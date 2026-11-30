@@ -102,6 +102,19 @@ export function toolError(
           next: "Run `crisper login`.",
         },
       );
+    // Disconnect on /mcp/authorize blocks this app before any tool runs, so
+    // nothing changed. Signing in again does not undo it (the server keeps
+    // this text off the auth prefix so clients don't loop through OAuth).
+    case "agent_disconnected":
+      return new CliError(
+        "ACCESS_DENIED",
+        message ||
+          "This app was disconnected from Crisper. To use it again, open /mcp/authorize on crisper.io and choose Allow again.",
+        {
+          exit: EXIT.denied,
+          next: "Choose Allow again there, then run the command again. `crisper login` does not reconnect it.",
+        },
+      );
     case "not_enabled":
       return paused();
     case "unavailable":

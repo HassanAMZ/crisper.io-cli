@@ -495,6 +495,21 @@ describe("error codes from the server", () => {
     expect(h.json().error.code).toBe(cliCode);
   });
 
+  it("agent_disconnected → exit 4 with the Allow again step, never a sign-in hint", async () => {
+    const text =
+      "This app was disconnected from Crisper. To use it again, open https://crisper.io/mcp/authorize and choose Allow again.";
+    h.tools.get_install_snippet = () => ({
+      error: text,
+      code: "agent_disconnected",
+    });
+    expect(await h.run("--json", "install", "snippet")).toBe(4);
+    const { error } = h.json();
+    expect(error.code).toBe("ACCESS_DENIED");
+    expect(error.message).toBe(text);
+    expect(error.next).toContain("Allow again");
+    expect(error.next).not.toMatch(/^Run `crisper login`/);
+  });
+
   it("shows Crisper's own message for a known code, a generic one for internal", async () => {
     h.tools.get_install_snippet = () => ({
       error: "Tracking isn't set up for this site yet.",
@@ -2178,10 +2193,10 @@ describe("0.0.7: parity commands, one MCP session, clearer errors", () => {
     expect(h.json()).toMatchObject({
       command: "version",
       ok: true,
-      data: { version: "0.0.14" },
+      data: { version: "0.0.15" },
     });
     expect(await h.run("--version")).toBe(0);
-    expect(h.out).toEqual(["0.0.14"]);
+    expect(h.out).toEqual(["0.0.15"]);
   });
 
   it("billing cancel shows the period end as a UTC minute, not raw ISO", async () => {
@@ -2460,6 +2475,9 @@ describe("0.0.7 council round 1", () => {
       "billing cancel": ["billing", "cancel", ...S, "--yes"],
       "dns records": ["dns", "records", ...S],
       "dns check": ["dns", "check", ...S],
+      "events guide": ["events", "guide", "contact", "form"],
+      "docs search": ["docs", "search", "shopify"],
+      "docs read": ["docs", "read", "https://crisper.io/blog/mcp/crisper-mcp"],
       "install check": ["install", "check", ...S],
       "install snippet": ["install", "snippet", ...S],
       "install guide": ["install", "guide", ...S],
@@ -3619,6 +3637,103 @@ describe("TASK-643 members", () => {
       message:
         "Member change could not be confirmed: Clerk gave no clear answer.",
       next: "Run `crisper members list` before trying again.",
+    });
+  });
+});
+
+describe("docs and events guide: answers with no site", () => {
+  let h: ReturnType<typeof harness>;
+  beforeEach(async () => {
+    h = harness();
+    await h.init();
+  });
+
+  it("events guide sends the action in words and prints the code to push", async () => {
+    h.tools.get_event_guide = () => ({
+      result: {
+        status: "matched",
+        note: "Push generate_lead_crisper only after the form succeeded.",
+        match: {
+          event: "generate_lead_crisper",
+          metaEvent: "Lead",
+          ga4Event: "generate_lead",
+          money: false,
+          code: 'window.dataLayer.push({ event: "generate_lead_crisper" });',
+        },
+        alternatives: [],
+        events: [],
+        notForwarded: [],
+        alreadyTracked: [],
+        guide: "THE FULL RULES",
+        guideUrl: "https://crisper.io/blog/mcp/track-custom-events-with-ai",
+      },
+    });
+    expect(await h.run("events", "guide", "contact", "form", "submitted")).toBe(
+      0,
+    );
+    expect(h.calls).toEqual([
+      {
+        name: "get_event_guide",
+        args: { action: "contact form submitted" },
+      },
+    ]);
+    const text = h.out.join("\n");
+    expect(text).toContain("Push generate_lead_crisper (Meta Lead):");
+    expect(text).toContain('event: "generate_lead_crisper"');
+    expect(text).not.toContain("THE FULL RULES");
+    expect(await h.run("events", "guide", "--full")).toBe(0);
+    expect(h.calls[0]?.args).toEqual({});
+    expect(h.out.join("\n")).toContain("THE FULL RULES");
+  });
+
+  it("docs search checks --limit before calling and lists each page with its url", async () => {
+    expect(await h.run("--json", "docs", "search", "x", "--limit", "11")).toBe(
+      2,
+    );
+    expect(h.calls).toEqual([]);
+    h.tools.search_docs = () => ({
+      result: {
+        query: "shopify theme",
+        results: [
+          {
+            title: "Crisper for Shopify stores",
+            section: "Questions about Shopify",
+            url: "https://crisper.io/integrations/shopify",
+            excerpt: "Your theme and checkout stay the same.",
+          },
+        ],
+        note: "Cite each url.",
+      },
+    });
+    expect(await h.run("docs", "search", "shopify", "theme")).toBe(0);
+    expect(h.calls[0]).toEqual({
+      name: "search_docs",
+      args: { query: "shopify theme", limit: 5 },
+    });
+    const text = h.out.join("\n");
+    expect(text).toContain(
+      "Crisper for Shopify stores · Questions about Shopify",
+    );
+    expect(text).toContain("https://crisper.io/integrations/shopify");
+  });
+
+  it("docs read of an unknown address is a usage error that points at docs search", async () => {
+    h.tools.read_doc = () => ({
+      result: {
+        found: false,
+        title: null,
+        url: null,
+        markdown: null,
+        truncated: false,
+        note: "No guide at that address.",
+      },
+    });
+    expect(
+      await h.run("--json", "docs", "read", "https://crisper.io/nope"),
+    ).toBe(2);
+    expect(h.json().error).toMatchObject({
+      code: "INVALID_ARGUMENT",
+      next: "Find one with `crisper docs search <words>`.",
     });
   });
 });

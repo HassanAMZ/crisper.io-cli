@@ -1,6 +1,6 @@
 ---
 name: crisper
-description: Use when setting up or checking Crisper conversion tracking, sites, DNS, billing, integrations, or events from a terminal with the crisperio CLI.
+description: Use when setting up or checking Crisper conversion tracking, sites, DNS, billing, integrations, or events from a terminal with the crisperio CLI, when adding a Crisper lead, booking or purchase event to a website's code, or when answering a question about Crisper.
 ---
 
 # Crisper from an agent
@@ -34,6 +34,14 @@ Use the returned next step and repeat status after completing each step:
 For reports, `crisper logs stats --site example.com --since 7d --by day,source --json` counts purchases and leads; `crisper logs list --since 24h --json` pages requests (pass `data.nextCursor` back with `--cursor`), and `crisper logs export --since 7d --output logs.ndjson --json` writes them to a file, up to `--max-pages` pages of 100. For export, `data.complete` false means it stopped early: resume with `--cursor` set to `data.nextCursor` and a new `--output`. `data.partial` true means Stape skipped rows in a busy stretch. For stats, `data.coverage.complete` false means counts are a minimum. Logs expose masked contacts only: email first letter + *** + domain, phone last four digits, IP first block. Missing/malformed or hashed contacts are null; there is no raw-contact option.
 
 If the site does not exist, propose it with `crisper sites add example.com --type shopify --json` first; with no organization yet, `crisper orgs create "Business name" --json` comes before it. `crisper integrations link --json` returns browser setup guidance. All dashboard manual providers support `integrations connect --platform <platform>` with hidden configuration JSON or `--configuration-stdin`; consult `integrations --help` for the fields. OpenAI Ads (`openai`: `pixelId`, `apiKey`) and Reddit (`reddit`: `pixelId`, `accessToken`) are beta: prepared, with delivery not yet proven. Quora (`quora`: `accountId`, `accessToken`), Nextdoor (`nextdoor`: `pixelId`, `clientId`, `accessToken`), Yelp (`yelp`: `accessToken`, optional `adAccountId`), AdRoll (`adroll`: `advertisableId`, `pixelId`, `accessToken`), Amazon Ads (`amazon`: `tagId`, optional `region` NA or EU, default NA), and Spotify (`spotify`: `connectionId`, `authToken`) are also beta. LinkedIn, Pinterest and beta platforms attach once per site. `integrations list --scope organization` discovers saved IDs; `connect --integration <id>` attaches one without changing credentials. `integrations update --integration <id>` replaces the full configuration for every site sharing it (omitted event mappings are removed; omitted GA4 apiSecret is preserved). Replace the example domain and pixel ID with the human's actual target.
+
+## Add an event to the website's code
+
+When the human wants a form submit, booking, purchase or other action counted, run `crisper events guide "contact form submitted" --json` (the action in their words) before editing. `data.match` holds the `<name>_crisper` event (`generate_lead_crisper` for a Lead) and the `window.dataLayer.push` code; `data.guide` holds the full rules. Tell the human the event name, then follow the rules: push only after the action succeeded, once per real action, email and phone in `user_data`, no other tracking script, nothing when `data.status` is `already_tracked` (follow `data.note`). After a test, run `crisper events verify --type lead --json` (or `--type purchase`) for a lead or purchase, or `crisper logs list --since 1h --event <Meta name> --json` for any other event.
+
+## Questions about Crisper
+
+For how Crisper works, platforms, pricing, Meta restrictions or setup steps, run `crisper docs search <words> --json` and answer from `data.results`, citing each URL; `crisper docs read <url> --json` returns a whole guide. No results means the guides don't cover it; say so rather than guessing.
 
 ## Add people to an organization
 

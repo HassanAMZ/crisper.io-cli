@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { clearSession, loadSession, saveSession } from "../src/auth/session.js";
-import { ConfigStore, MemoryStore, secretName } from "../src/auth/store.js";
+import {
+  ConfigStore,
+  MemoryStore,
+  secretName,
+  storageUnavailable,
+} from "../src/auth/store.js";
 import { type CliConfig } from "../src/config.js";
 import { stored } from "./stored.js";
 
@@ -117,6 +122,32 @@ describe("session storage", () => {
       code: "AUTH_REQUIRED",
       exit: 3,
     });
+  });
+
+  it("keeps the profile when the store refuses a delete, so the next logout retries", async () => {
+    const d = await deps();
+    const realDelete = d.secrets.delete.bind(d.secrets);
+    let refuse = true;
+    d.secrets.delete = async (name: string) => {
+      if (refuse && name.endsWith("|refresh"))
+        throw storageUnavailable(new Error("keychain locked"));
+      return realDelete(name);
+    };
+    await expect(clearSession(d)).rejects.toMatchObject({
+      code: "STORAGE_UNAVAILABLE",
+    });
+    expect(await stored(d.secrets, "refresh")).toBe("rt1");
+    expect(
+      (await d.configs.read()).profiles["https://crisper.io"],
+    ).toBeDefined();
+
+    refuse = false;
+    await clearSession(d);
+    expect(await stored(d.secrets, "refresh")).toBeNull();
+    expect(d.secrets.names()).toEqual([]);
+    expect(
+      (await d.configs.read()).profiles["https://crisper.io"],
+    ).toBeUndefined();
   });
 
   it("signOut revokes both tokens with the public client ID and clears locally even when the server is down", async () => {

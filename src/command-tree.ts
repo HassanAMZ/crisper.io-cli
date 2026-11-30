@@ -73,6 +73,17 @@ export const EXAMPLES: Record<string, string[]> = {
   "install guide": ["crisper install guide --site example.com --json"],
   "events list": ["crisper events list --type purchase --limit 10 --json"],
   "events verify": ["crisper events verify --type purchase --wait 5 --json"],
+  "events guide": [
+    'crisper events guide "contact form submitted" --json',
+    "crisper events guide purchase --full",
+  ],
+  "docs search": [
+    "crisper docs search does it work with Shopify --json",
+    'crisper docs search "why did my leads drop"',
+  ],
+  "docs read": [
+    "crisper docs read https://crisper.io/blog/mcp/crisper-mcp --json",
+  ],
   "logs list": [
     "crisper logs list --site example.com --since 24h --event Purchase --json",
   ],

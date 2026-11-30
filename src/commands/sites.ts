@@ -21,6 +21,7 @@ export const SITE_TYPES = [
   "wordpress",
   "clickfunnels",
   "kajabi",
+  "gohighlevel",
   "shopify",
   "medusa",
   "magento",

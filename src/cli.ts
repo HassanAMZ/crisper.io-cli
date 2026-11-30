@@ -13,13 +13,14 @@ import {
   defaultContext,
   sessionOf,
 } from "./commands/context.js";
+import { docsRead, docsSearch, eventsGuide } from "./commands/docs.js";
 import {
   KEY_EVENTS_TOOLS,
   type KeyEventsOperation,
   keyEventsCommand,
 } from "./commands/key-events.js";
-import { type MembersRequest, membersCommand } from "./commands/members.js";
 import { logsDrop, logsExport, logsList, logsStats } from "./commands/logs.js";
+import { type MembersRequest, membersCommand } from "./commands/members.js";
 import {
   orgsCreate,
   orgsList,
@@ -479,7 +480,20 @@ export function createProgram(deps: ProgramDeps = {}): {
     ),
   );
 
-  const events = program.command("events").description("what Crisper received");
+  const events = program
+    .command("events")
+    .description("what Crisper received, and the events a website sends it");
+  events
+    .command("guide [action...]")
+    .description(
+      "the <name>_crisper event to push for an action, with its code (no site needed)",
+    )
+    .option("--full", "also print the full rules for a coding agent", false)
+    .action((action: string[], flags: { full: boolean }) =>
+      run("events guide", argvForRun, async (ctx) =>
+        eventsGuide(ctx, await sessionOf(ctx), action, flags),
+      ),
+    );
   withSite(
     events
       .command("list")
@@ -501,6 +515,27 @@ export function createProgram(deps: ProgramDeps = {}): {
       signedIn(eventsVerify)(ctx, flags),
     ),
   );
+
+  const docs = program
+    .command("docs")
+    .description("answers from Crisper's guides (no site needed)");
+  docs
+    .command("search <words...>")
+    .description("search Crisper's guides; best page first, with an excerpt")
+    .option("--limit <n>", "1 to 10 (default 5)")
+    .action((words: string[], flags: { limit?: string }) =>
+      run("docs search", argvForRun, async (ctx) =>
+        docsSearch(ctx, await sessionOf(ctx), words, flags),
+      ),
+    );
+  docs
+    .command("read <url>")
+    .description("one guide in full, as Markdown, by its URL from docs search")
+    .action((url: string) =>
+      run("docs read", argvForRun, async (ctx) =>
+        docsRead(ctx, await sessionOf(ctx), url),
+      ),
+    );
 
   const logs = program
     .command("logs")
