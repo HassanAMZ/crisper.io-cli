@@ -845,7 +845,9 @@ export async function billingLink(
     data,
     human: () =>
       [
-        `Open this to choose a plan and pay for ${safeText(site.domain)}:`,
+        d.canManageBilling === false
+          ? `Open Billing for ${safeText(site.domain)} to see invoices and subscription status. Ask an admin to make changes.`
+          : `Open this to choose a plan and pay for ${safeText(site.domain)}:`,
         safeText(url ?? ""),
         "",
         "Then run `crisper billing status`.",

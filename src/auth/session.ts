@@ -151,8 +151,9 @@ export async function saveSession(
  * Remove one sign-in's secrets and, if this folder still holds that sign-in,
  * its profile. With no key, the folder's current sign-in. A process holding
  * an older sign-in never clears a newer one made in the same folder. Every
- * step is attempted; if the credential store refused a deletion, that is
- * reported after the rest is cleaned, never hidden behind "signed out".
+ * secret deletion is attempted; if the credential store refused one, that is
+ * reported, never hidden behind "signed out", and the profile stays so the
+ * next logout retries it.
  * Takes the lock; code already holding it calls clearHeld.
  */
 export const clearSession = (deps: SessionDeps, key?: SessionKey) =>
@@ -172,11 +173,13 @@ async function clearHeld(deps: SessionDeps, key?: SessionKey) {
       failure ??= error;
     }
   }
+  // A token the store would not delete keeps its profile, so the next logout
+  // finds it and tries again instead of leaving it with nothing pointing at it.
+  if (failure) throw failure;
   if (current && sameSignIn(current, target)) {
     delete file.profiles[config.origin];
     await configs.write(file);
   }
-  if (failure) throw failure;
 }
 
 /**
