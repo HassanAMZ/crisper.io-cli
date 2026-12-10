@@ -948,9 +948,13 @@ export function createProgram(deps: ProgramDeps = {}): {
         if (error.exitCode === 0) return EXIT.ok;
         // A group without its subcommand (`crisper sites`): commander shows
         // help and reports "(outputHelp)"; name the choices instead.
-        const group = commandTree(program).find(
-          (c) => `crisper ${c.command}` === usageCommand,
-        )?.node;
+        // Bare `crisper` (as with `crisper --json` from a script) is the top group.
+        const group =
+          usageCommand === "crisper"
+            ? program
+            : commandTree(program).find(
+                (c) => `crisper ${c.command}` === usageCommand,
+              )?.node;
         const usage = new CliError(
           "INVALID_ARGUMENT",
           error.code === "commander.help" && group

@@ -1,5 +1,6 @@
 import { CliError, EXIT } from "../errors.js";
 import { isRecord } from "../record.js";
+import { oauthSignal } from "./device.js";
 
 /**
  * Everything the CLI needs to sign in comes from two public documents: the
@@ -28,9 +29,15 @@ const invalid = (what: string) =>
     },
   );
 
+const cancelled = () =>
+  new CliError("INTERRUPTED", "Sign-in cancelled.", {
+    exit: EXIT.interrupted,
+  });
+
 async function fetchJson(
   url: string,
   fetcher: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   let response: Response;
   try {
@@ -38,8 +45,11 @@ async function fetchJson(
       headers: { accept: "application/json" },
       // Discovery decides where credentials go: a redirect is not followed.
       redirect: "manual",
+      // A stalled server ends in a timeout, and Ctrl-C stops it at once.
+      signal: oauthSignal(signal),
     });
   } catch {
+    if (signal?.aborted) throw cancelled();
     throw new CliError(
       "NETWORK_ERROR",
       `Could not reach ${new URL(url).host}.`,
@@ -73,10 +83,12 @@ function stripSlash(s: string) {
 export async function discoverAuth(
   origin: string,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<AuthMetadata> {
   const prm = await fetchJson(
     `${origin}/.well-known/oauth-protected-resource/api/mcp`,
     fetcher,
+    signal,
   );
   const resource = prm.resource;
   if (typeof resource !== "string" || !resource.endsWith("/api/mcp"))
@@ -96,6 +108,7 @@ export async function discoverAuth(
   const as = await fetchJson(
     `${issuer}/.well-known/oauth-authorization-server`,
     fetcher,
+    signal,
   );
   if (typeof as.issuer !== "string" || stripSlash(as.issuer) !== issuer)
     throw invalid("issuer mismatch");
