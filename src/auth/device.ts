@@ -34,6 +34,19 @@ type Deps = {
 const form = (fields: Record<string, string>) =>
   new URLSearchParams(fields).toString();
 
+/** Nothing credential-related waits forever: a stalled issuer must not block sign-in or cleanup. */
+export const OAUTH_TIMEOUT_MS = 15_000;
+
+/**
+ * Each sign-in request ends after OAUTH_TIMEOUT_MS, or at once on Ctrl-C.
+ * Only the caller's signal means "cancelled"; the timeout reads as a network
+ * failure.
+ */
+export const oauthSignal = (signal?: AbortSignal) =>
+  signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(OAUTH_TIMEOUT_MS)])
+    : AbortSignal.timeout(OAUTH_TIMEOUT_MS);
+
 const network = (host: string) =>
   new CliError("NETWORK_ERROR", `Could not reach ${host}.`, {
     exit: EXIT.failure,
@@ -93,7 +106,7 @@ async function postForm(
       body: form(fields),
       // A credential-bearing POST never follows a redirect to another host.
       redirect: "manual",
-      ...(signal ? { signal } : {}),
+      signal: oauthSignal(signal),
     });
   } catch (error) {
     if (signal?.aborted) throw cancelled();
@@ -233,6 +246,18 @@ export async function pollForToken(
         throw error;
       networkFailures += 1;
       if (networkFailures > 5) throw error;
+      continue;
+    }
+    // A 5xx with no OAuth error (a gateway's HTML 502) says nothing about the
+    // code: retry it like a dropped connection while the code is still valid.
+    if (result.status >= 500 && typeof result.body.error !== "string") {
+      networkFailures += 1;
+      if (networkFailures > 5)
+        throw new CliError("SERVER_ERROR", "Sign-in failed.", {
+          exit: EXIT.failure,
+          retryable: true,
+          next: "Run `crisper login` again.",
+        });
       continue;
     }
     networkFailures = 0;

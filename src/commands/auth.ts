@@ -69,7 +69,11 @@ export async function login(
 
   const { meta, start } = await waiting(
     async () => {
-      const meta = await discoverAuth(ctx.config.origin, ctx.fetcher);
+      const meta = await discoverAuth(
+        ctx.config.origin,
+        ctx.fetcher,
+        ctx.signal,
+      );
       const start = await requestDeviceCode(
         {
           endpoint: meta.deviceAuthorizationEndpoint,
@@ -77,7 +81,7 @@ export async function login(
           scope: ctx.config.scope,
           resource: meta.resource,
         },
-        { fetcher: ctx.fetcher },
+        { fetcher: ctx.fetcher, signal: ctx.signal },
       );
       return { meta, start };
     },

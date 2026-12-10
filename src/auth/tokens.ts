@@ -1,15 +1,14 @@
 import { CliError, EXIT } from "../errors.js";
 import { record } from "../record.js";
-import { type TokenSet, tokenSetFrom } from "./device.js";
+import { OAUTH_TIMEOUT_MS, type TokenSet, tokenSetFrom } from "./device.js";
+
+export { OAUTH_TIMEOUT_MS };
 
 const form = (fields: Record<string, string>) =>
   new URLSearchParams(fields).toString();
 
 /** Credential-bearing requests never follow a redirect: a 3xx is a failure. */
 export const NO_REDIRECT = { redirect: "manual" } as const;
-
-/** Nothing credential-related waits forever: a stalled issuer must not block cleanup. */
-export const OAUTH_TIMEOUT_MS = 15_000;
 
 /** Refresh with the public client's ID only. `invalid_grant` means the session is gone. */
 export async function refreshTokens(
