@@ -1,15 +1,16 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  StreamableHTTPClientTransport,
-  StreamableHTTPError,
-} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-
 import { type Session } from "../auth/session.js";
 import { CliError, EXIT } from "../errors.js";
 import { waiting } from "../net.js";
 import { safeText } from "../output.js";
 import { isRecord } from "../record.js";
 import { VERSION } from "../version.js";
+import {
+  HttpStatusError,
+  NetworkError,
+  RpcError,
+  type RequestOptions,
+  post,
+} from "./http.js";
 
 /**
  * The CLI is one more MCP client. Every command is a tool call to
@@ -17,9 +18,6 @@ import { VERSION } from "../version.js";
  * that token may see. A 401 gets one refresh and one retry, then exit 3.
  */
 export type ToolResult = { data: unknown; requestId: string | null };
-
-/** The SDK's error carries only the status; the server's Retry-After is kept here. */
-let lastRetryAfter: number | null = null;
 
 /** Where the server puts a tool error's stable code (lib/mcp/server.ts). */
 export const ERROR_CODE_META = "io.crisper/errorCode";
@@ -225,98 +223,130 @@ function legacyCode(text: string): string | null {
   return LEGACY[text] ?? null;
 }
 
+const PROTOCOL_VERSION = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+]);
+
 type Connection = {
-  client: Client;
-  transport: StreamableHTTPClientTransport;
+  endpoint: string;
+  headers: Record<string, string>;
+  nextId: number;
 };
 
-/**
- * One MCP session per origin and token for the life of a command, so a site
- * command's `list_sites` and its own tool share one `initialize` (two fewer
- * round trips). Kept in memory only; `closeConnections` ends them when the
- * command finishes, and any transport failure drops that session.
- */
-const connections = new Map<string, Promise<Connection>>();
+// Only session metadata survives a POST. Once opened, each subsequent call on
+// a reused connection supplies its own fetcher, abort signal and deadline.
+type Opening = {
+  controller: AbortController;
+  promise: Promise<Connection>;
+  waiters: number;
+};
+const connections = new Map<string, Opening | Connection>();
 
-/** End every open MCP session (cli.ts calls this after each command). */
 export async function closeConnections() {
-  const open = [...connections.values()];
+  for (const entry of connections.values())
+    if ("controller" in entry) entry.controller.abort();
   connections.clear();
-  await Promise.all(
-    open.map((c) =>
-      c.then(({ transport }) => transport.close()).catch(() => {}),
-    ),
-  );
-}
-
-function connectionKey(origin: string, token: string) {
-  return `${origin} ${token}`;
-}
-
-async function dropConnection(key: string) {
-  const conn = connections.get(key);
-  connections.delete(key);
-  await conn?.then(({ transport }) => transport.close()).catch(() => {});
-}
-
-function connect(
-  origin: string,
-  token: string,
-  fetcher: typeof fetch,
-  signal: AbortSignal | undefined,
-): Promise<Connection> {
-  const key = connectionKey(origin, token);
-  const existing = connections.get(key);
-  if (existing) return existing;
-  const opening = openConnection(origin, token, fetcher, signal);
-  connections.set(key, opening);
-  opening.catch(() => {
-    if (connections.get(key) === opening) connections.delete(key);
-  });
-  return opening;
 }
 
 async function openConnection(
   origin: string,
   token: string,
-  fetcher: typeof fetch,
-  signal: AbortSignal | undefined,
+  options: RequestOptions,
 ): Promise<Connection> {
-  const client = new Client({ name: "crisperio-cli", version: VERSION });
-  const endpoint = new URL(`${origin}/api/mcp`);
-  const remembering: typeof fetch = async (input, init) => {
-    const method =
-      init?.method ?? (input instanceof Request ? input.method : "GET");
-    const url = input instanceof Request ? input.url : String(input);
-    // Crisper has no standalone SSE stream. Avoid the SDK's extra connection
-    // after initialization; the server would always answer this GET with 405.
-    if (method.toUpperCase() === "GET" && url === endpoint.href)
-      return new Response(null, { status: 405 });
-    // The SDK sets its own signal on each request; add ours so Ctrl-C reaches
-    // every request, including the initialize handshake.
-    const signals = [init?.signal, signal].filter(
-      (s): s is AbortSignal => s instanceof AbortSignal,
-    );
-    const response = await fetcher(input, {
-      ...init,
-      ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
-    });
-    const retry = Number(response.headers.get("retry-after"));
-    lastRetryAfter = Number.isFinite(retry) && retry > 0 ? retry : null;
-    return response;
+  const endpoint = `${origin}/api/mcp`;
+  const headers = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    authorization: `Bearer ${token}`,
   };
-  const transport = new StreamableHTTPClientTransport(endpoint, {
-    requestInit: { headers: { authorization: `Bearer ${token}` } },
-    fetch: remembering,
-  });
-  try {
-    if (signal?.aborted) throw abortError();
-    await client.connect(transport, signal ? { signal } : undefined);
-  } catch (error) {
-    await transport.close().catch(() => {});
-    throw error;
+  const init = await post(
+    endpoint,
+    headers,
+    {
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "crisperio-cli", version: VERSION },
+      },
+    },
+    options,
+  );
+  const session = init.headers.get("mcp-session-id");
+  const version = init.result.protocolVersion;
+  if (
+    version !== undefined &&
+    (typeof version !== "string" || !SUPPORTED_PROTOCOL_VERSIONS.has(version))
+  )
+    throw new Error("Unsupported MCP protocol version");
+  const negotiated = {
+    ...headers,
+    ...(session ? { "mcp-session-id": session } : {}),
+    "mcp-protocol-version":
+      typeof version === "string" ? version : PROTOCOL_VERSION,
+  };
+  await post(
+    endpoint,
+    negotiated,
+    { method: "notifications/initialized" },
+    options,
+  );
+  return { endpoint, headers: negotiated, nextId: 2 };
+}
+
+async function getConnection(
+  key: string,
+  origin: string,
+  token: string,
+  options: RequestOptions,
+): Promise<Connection> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  let opening = connections.get(key);
+  if (!opening) {
+    const controller = new AbortController();
+    opening = {
+      controller,
+      promise: openConnection(origin, token, {
+        ...options,
+        signal: controller.signal,
+      }),
+      waiters: 0,
+    };
+    connections.set(key, opening);
   }
-  return { client, transport };
+  if ("endpoint" in opening) return opening;
+
+  // Each caller owns its wait. Only the last departing waiter can cancel
+  // an unfinished handshake, even if the first caller started it.
+  opening.waiters++;
+  let interrupt: (() => void) | undefined;
+  try {
+    const aborted =
+      signal &&
+      new Promise<never>((_, reject) => {
+        interrupt = () => reject(abortError());
+        signal.addEventListener("abort", interrupt, { once: true });
+        if (signal.aborted) interrupt();
+      });
+    const connection = await (aborted
+      ? Promise.race([opening.promise, aborted])
+      : opening.promise);
+    opening.controller.signal.throwIfAborted();
+    if (connections.get(key) === opening) connections.set(key, connection);
+    return connection;
+  } finally {
+    if (interrupt) signal?.removeEventListener("abort", interrupt);
+    opening.waiters--;
+    if (!opening.waiters && connections.get(key) === opening) {
+      connections.delete(key);
+      opening.controller.abort();
+    }
+  }
 }
 
 async function once(
@@ -324,28 +354,46 @@ async function once(
   token: string,
   name: string,
   args: Record<string, unknown>,
-  fetcher: typeof fetch,
+  options: RequestOptions,
   write: boolean,
-  signal: AbortSignal | undefined,
 ): Promise<ToolResult> {
-  const key = connectionKey(origin, token);
-  let result: Awaited<ReturnType<Client["callTool"]>>;
+  const key = `${origin} ${token}`;
+  const connection = await getConnection(key, origin, token, options);
+  options.signal?.throwIfAborted();
+  let result: Record<string, unknown>;
   try {
-    const { client } = await connect(origin, token, fetcher, signal);
-    if (signal?.aborted) throw abortError();
-    result = await client.callTool(
-      { name, arguments: args },
-      undefined,
-      signal ? { signal } : undefined,
-    );
+    ({ result } = await post(
+      connection.endpoint,
+      connection.headers,
+      {
+        id: connection.nextId++,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      options,
+    ));
+    if (
+      (result.isError !== undefined && typeof result.isError !== "boolean") ||
+      (result.structuredContent !== undefined &&
+        (!isRecord(result.structuredContent) ||
+          Array.isArray(result.structuredContent))) ||
+      (result.structuredContent === undefined && !Array.isArray(result.content))
+    )
+      throw new Error("Invalid MCP tool response");
   } catch (error) {
-    // A failed request may leave the session unusable: start the next call afresh.
-    await dropConnection(key);
+    // A late failure must not evict a newer session opened by another call.
+    if (connections.get(key) === connection) connections.delete(key);
     throw error;
   }
+  if (!result.isError && result.structuredContent !== undefined)
+    return { data: result.structuredContent, requestId: null };
+
   const content = Array.isArray(result.content) ? result.content : [];
   const text = content
-    .filter((c): c is { type: "text"; text: string } => c.type === "text")
+    .filter(
+      (c): c is { type: "text"; text: string } =>
+        isRecord(c) && c.type === "text" && typeof c.text === "string",
+    )
     .map((c) => c.text)
     .join("\n");
   if (result.isError) {
@@ -361,8 +409,6 @@ async function once(
         : null,
     );
   }
-  if (result.structuredContent !== undefined)
-    return { data: result.structuredContent, requestId: null };
   try {
     return { data: JSON.parse(text), requestId: null };
   } catch {
@@ -371,7 +417,7 @@ async function once(
 }
 
 function isUnauthorized(error: unknown) {
-  return error instanceof StreamableHTTPError && error.code === 401;
+  return error instanceof HttpStatusError && error.status === 401;
 }
 
 /**
@@ -392,18 +438,23 @@ async function callToolNow(
   fetcher: typeof fetch = fetch,
   {
     write = false,
-    signal,
-  }: { write?: boolean; signal?: AbortSignal | undefined } = {},
+    ...request
+  }: {
+    write?: boolean;
+    signal?: AbortSignal | undefined;
+    timeoutMs?: number;
+  } = {},
 ): Promise<ToolResult> {
+  const options = { ...request, fetcher };
+  const { signal } = options;
   try {
     return await once(
       origin,
       await session.accessToken(),
       name,
       args,
-      fetcher,
+      options,
       write,
-      signal,
     );
   } catch (error) {
     if (!isUnauthorized(error))
@@ -415,9 +466,8 @@ async function callToolNow(
       await session.accessToken({ forceRefresh: true }),
       name,
       args,
-      fetcher,
+      options,
       write,
-      signal,
     );
   } catch (error) {
     if (isUnauthorized(error))
@@ -441,14 +491,14 @@ export function mapTransport(error: unknown, write = false): unknown {
       // A change sent before Ctrl-C may still have been made.
       ...(write ? { next: CHECK_BEFORE_RETRY } : {}),
     });
-  if (error instanceof StreamableHTTPError) {
-    if (error.code === 429) return rateLimited(lastRetryAfter ?? 60);
+  if (error instanceof HttpStatusError) {
+    if (error.status === 429) return rateLimited(error.retryAfter ?? 60);
     // The route sends Retry-After 5 for a brief sign-in check outage and 60 for the kill switch.
-    if (error.code === 503) {
-      const wait = lastRetryAfter ?? 60;
+    if (error.status === 503) {
+      const wait = error.retryAfter ?? 60;
       return wait <= 10 ? transient(wait) : paused(wait);
     }
-    if (error.code === 403)
+    if (error.status === 403)
       return new CliError("ACCESS_DENIED", "This login can't use that.", {
         exit: EXIT.denied,
       });
@@ -457,7 +507,19 @@ export function mapTransport(error: unknown, write = false): unknown {
   // garbled response) may have happened: never invite a blind retry. Statuses
   // above (429, 503, 403) are refused before the tool runs.
   if (write) return unconfirmed(null);
-  if (error instanceof TypeError && /fetch/i.test(error.message))
+  if (error instanceof RpcError) {
+    if (error.code === -32602)
+      return new CliError(
+        "INVALID_ARGUMENT",
+        "Crisper rejected the tool arguments.",
+        { exit: EXIT.usage },
+      );
+    return generic();
+  }
+  if (
+    error instanceof NetworkError ||
+    (error instanceof TypeError && /fetch/i.test(error.message))
+  )
     return new CliError("NETWORK_ERROR", "Could not reach Crisper.", {
       exit: EXIT.failure,
       retryable: true,

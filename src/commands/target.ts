@@ -3,8 +3,11 @@ import { CliError, EXIT } from "../errors.js";
 import { callTool } from "../mcp/client.js";
 import { safeText } from "../output.js";
 import { isRecord } from "../record.js";
+import { normalizeDomain } from "../validation.js";
 import { type CommandContext } from "./context.js";
 import { canChoose, fetchOrganizations } from "./orgs.js";
+
+export { normalizeDomain };
 
 export type Site = {
   websiteId: string;
@@ -80,16 +83,6 @@ export async function listSites(
     ];
   });
   return { orgId, sites, truncated: d.truncated === true };
-}
-
-/** `example.com`, `https://www.example.com/` and `EXAMPLE.com` name the same site. */
-export function normalizeDomain(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/\/.*$/, "")
-    .replace(/^www\./, "");
 }
 
 /**

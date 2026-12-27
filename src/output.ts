@@ -103,6 +103,13 @@ export function safeJson(value: unknown): string {
   );
 }
 
+/** Shared by the bin's fast path and the programmatic CLI. */
+export function versionJson(version: string): string {
+  return safeJson(
+    envelope("version", { origin: "" }, { ok: true, data: { version } }),
+  );
+}
+
 export function table(rows: string[][]): string {
   if (rows.length === 0) return "";
   const cells = rows.map((r) => r.map(safeText));

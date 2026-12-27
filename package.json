@@ -29,12 +29,12 @@
     "prepublishOnly": "node scripts/check-public.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
     "@napi-rs/keyring": "^2.1.2",
     "commander": "^14.0.3",
     "open": "^11.0.4"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^24.19.1",
     "typescript": "^5.9.3",
     "vitest": "^5.0.3"
