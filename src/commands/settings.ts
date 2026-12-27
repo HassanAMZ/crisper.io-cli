@@ -32,7 +32,7 @@ export async function settingsCommand(
   approvalFlagsOrThrow(flags);
   if (flags.confirmation) input.confirmation = flags.confirmation;
   if (update && flags.inputStdin)
-    Object.assign(input, parseChange(await ctx.prompter.stdin(), tool));
+    Object.assign(input, parseChange(await ctx.prompter.stdin(ctx.signal), tool));
   if (tool === "resend_event" || tool === "get_resend_options") {
     if (!flags.log || (tool === "resend_event" && !flags.integration))
       throw new CliError(

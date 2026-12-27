@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { type Readable } from "node:stream";
 
 import { CliError, EXIT } from "./errors.js";
 import { viaRunner } from "./invocation.js";
@@ -15,8 +16,8 @@ export type Prompter = {
   ask(question: string): Promise<string>;
   /** Ask without echoing what is typed. */
   secret(question: string): Promise<string>;
-  /** Read all of standard input (for `--token-stdin`). */
-  stdin(): Promise<string>;
+  /** Read all of standard input (for `--token-stdin`), until `signal` aborts. */
+  stdin(signal?: AbortSignal): Promise<string>;
   /** Choose one from a list with the arrow keys; null when skipped. */
   choose(question: string, choices: Choice[]): Promise<string | null>;
 };
@@ -26,6 +27,91 @@ const ESCAPES = /\u001b(?:\[\[?[0-?]*[ -/]*[@-~]?|O[0-9;]*[A-Za-z]?)/g;
 /** One cut off by the end of a chunk; the rest follows at once. */
 const PARTIAL_ESCAPE = /\u001b(?:\[\[?[0-?]*[ -/]*|O[0-9;]*)?$/;
 const PARTIAL_MS = 100;
+
+const cancelled = () =>
+  new CliError("INTERRUPTED", "Cancelled.", { exit: EXIT.interrupted });
+
+/**
+ * The most piped input read into memory. The commands have their own, much
+ * smaller limits (24,000 characters at most); this only stops a wrong file or
+ * an endless pipe before it fills memory.
+ */
+export const MAX_STDIN_BYTES = 256 * 1024;
+
+/**
+ * Read a piped stream to its end. Ctrl-C (`signal`) or too much input ends it
+ * at once: the stream is paused and let go, so an open pipe can't keep the
+ * process running.
+ */
+export function readStdin(
+  stream: Readable & { isTTY?: boolean },
+  signal?: AbortSignal,
+  maxBytes = MAX_STDIN_BYTES,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (stream.isTTY)
+      return reject(
+        new CliError(
+          "INVALID_ARGUMENT",
+          "Stdin input needs the token or configuration JSON piped in.",
+          {
+            exit: EXIT.usage,
+            next: "Pipe it, or omit the stdin option to use the hidden prompt.",
+          },
+        ),
+      );
+    if (signal?.aborted) return reject(cancelled());
+    // Already read to the end: no event would ever come.
+    if (stream.readableEnded) return resolve("");
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+    // Synchronous, so chunks already buffered aren't delivered after the end.
+    const release = () => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", fail);
+      stream.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+      stream.pause();
+    };
+    const fail = (error: Error) => {
+      release();
+      reject(error);
+    };
+    const onAbort = () => fail(cancelled());
+    const onData = (chunk: Buffer | string) => {
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      size += bytes.length;
+      if (size > maxBytes)
+        return fail(
+          new CliError("INVALID_ARGUMENT", "Piped input is too large.", {
+            exit: EXIT.usage,
+          }),
+        );
+      chunks.push(bytes);
+    };
+    const onEnd = () => {
+      release();
+      resolve(Buffer.concat(chunks).toString("utf8").trim());
+    };
+    // Closed without "end": what arrived may be cut short, so don't use it.
+    const onClose = () =>
+      fail(
+        new CliError("INVALID_ARGUMENT", "Piped input stopped early.", {
+          exit: EXIT.usage,
+        }),
+      );
+    if (stream.destroyed) return onClose();
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", fail);
+    stream.on("close", onClose);
+    stream.resume();
+  });
+}
 
 export const terminal: Prompter = {
   ask(question) {
@@ -104,20 +190,7 @@ export const terminal: Prompter = {
       const release = readRaw(input, onData, () => done(null, true));
     });
   },
-  async stdin() {
-    if (process.stdin.isTTY)
-      throw new CliError(
-        "INVALID_ARGUMENT",
-        "Stdin input needs the token or configuration JSON piped in.",
-        {
-          exit: EXIT.usage,
-          next: "Pipe it, or omit the stdin option to use the hidden prompt.",
-        },
-      );
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks).toString("utf8").trim();
-  },
+  stdin: (signal) => readStdin(process.stdin, signal),
   choose: pick,
 };
 
