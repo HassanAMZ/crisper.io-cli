@@ -1,7 +1,7 @@
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 
 import { saveSession } from "../src/auth/session.js";
 import { ConfigStore, MemoryStore, type Profile } from "../src/auth/store.js";
@@ -124,9 +124,9 @@ function harness() {
     json: () => JSON.parse(out[0]!),
     listCalls: () => calls.filter((c) => c.name === "list_sites"),
     async init() {
-      configs = new ConfigStore(
-        join(await mkdtemp(join(tmpdir(), "crisperio-pages-")), "config.json"),
-      );
+      const dir = await mkdtemp(join(tmpdir(), "crisperio-pages-"));
+      onTestFinished(() => rm(dir, { recursive: true, force: true }));
+      configs = new ConfigStore(join(dir, "config.json"));
       await saveSession(
         {
           config: context(
@@ -475,10 +475,9 @@ describe("the saved default site on reads", () => {
   });
 
   it("logs export skips the list too", async () => {
-    const output = join(
-      await mkdtemp(join(tmpdir(), "crisperio-export-")),
-      "logs.ndjson",
-    );
+    const dir = await mkdtemp(join(tmpdir(), "crisperio-export-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const output = join(dir, "logs.ndjson");
     expect(
       await h.run(
         "--json",
@@ -648,6 +647,7 @@ describe("the saved default site on reads", () => {
         "Your saved website belongs to a different organization.",
       );
       expect(await readFile(output, "utf8")).toBe("original\n");
+      expect(await readdir(dir)).toEqual(["logs.ndjson"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

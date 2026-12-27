@@ -143,16 +143,6 @@ export type ResolveOptions = {
   fresh?: boolean;
 };
 
-/**
- * Which site a command acts on: --site (a websiteId or a domain), else the
- * saved default, else the organization's only site. A domain is matched only
- * inside the chosen organization, so a typo can never reach another tenant.
- *
- * With `fastDefault`, a saved default in its own organization is used as is.
- * The websiteId alone picks the site, and the server checks on every call
- * that this login may see it: a deleted site, or one this login lost, still
- * ends in ACCESS_DENIED.
- */
 const wrongOrgError = () =>
   new CliError(
     "INVALID_ARGUMENT",
@@ -178,6 +168,16 @@ export function assertFastDefaultOrg(
     throw wrongOrgError();
 }
 
+/**
+ * Which site a command acts on: --site (a websiteId or a domain), else the
+ * saved default, else the organization's only site. A domain is matched only
+ * inside the chosen organization, so a typo can never reach another tenant.
+ *
+ * With `fastDefault`, a saved default in its own organization is used as is.
+ * The websiteId alone picks the site, and the server checks on every call
+ * that this login may see it: a deleted site, or one this login lost, still
+ * ends in ACCESS_DENIED.
+ */
 export async function resolveSite(
   ctx: CommandContext,
   session: Session,
@@ -210,18 +210,21 @@ export async function resolveSite(
   const wanted = flags.site ?? defaultSiteId ?? null;
   // A cached match is useful for reads. Refresh on a miss or an implicit
   // single-site choice, since other sites may have appeared in the meantime.
-  const cached = !options.fresh && wanted ? ctx.shell?.sites.get(orgId) : undefined;
-  if (cached) {
-    const site = matchSite(cached, wanted);
+  if (!options.fresh && wanted) {
+    const cached = ctx.shell?.sites.get(orgId);
+    const site = cached && matchSite(cached.sites, wanted);
     if (site) return found(site);
   }
-  const list = await listSites(ctx, session, orgId, (sites) =>
-    !wanted || !!matchSite({ sites, truncated: true }, wanted),
-  );
-  const site = matchSite(list, wanted);
-  if (site) return found(site);
-  const { sites, truncated } = list;
+  let match: Site | undefined;
+  const { sites, truncated } = await listSites(ctx, session, orgId, (page) => {
+    if (!wanted) return true;
+    match = matchSite(page, wanted);
+    return match !== undefined;
+  });
+  if (match) return found(match);
   if (!wanted) {
+    // A truncated list may hide other sites.
+    if (sites.length === 1 && !truncated) return found(sites[0]!);
     const none = sites.length === 0 && !truncated;
     throw new CliError(
       none ? "CUSTOMER_ACTION_REQUIRED" : "INVALID_ARGUMENT",
@@ -251,9 +254,7 @@ export async function resolveSite(
   );
 }
 
-function matchSite({ sites, truncated }: Pick<SiteList, "sites" | "truncated">, wanted: string | null) {
-  // A truncated list may hide other sites, so "the only one" can't be trusted.
-  if (!wanted) return sites.length === 1 && !truncated ? sites[0] : undefined;
+function matchSite(sites: Site[], wanted: string) {
   const byId = sites.find((s) => s.websiteId === wanted);
   if (byId) return byId;
   const domain = normalizeDomain(wanted);
