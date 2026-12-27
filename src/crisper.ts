@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { VERSION } from "./version.js";
 
-// A downstream reader (e.g. head) can finish before we do.
+// A downstream reader (e.g. head) can finish before we do; preserve the real exit code.
 process.stdout.on("error", (error) => {
-  if (error.code === "EPIPE") process.exit(0);
+  if (error.code === "EPIPE") return;
   throw error;
 });
 

@@ -51,8 +51,7 @@ function parseEvent(payload: string): unknown {
   try {
     return JSON.parse(payload);
   } catch {
-    // SyntaxError can quote untrusted response text.
-    throw new Error("Invalid JSON event");
+    return undefined;
   }
 }
 
@@ -69,6 +68,27 @@ async function readEvents(
   let pending = "";
   let data: string[] = [];
   let event = "";
+  const handleLine = (line: string): Result | undefined => {
+    if (!line) {
+      if (data.length && (!event || event === "message")) {
+        const payload = data.join("\n");
+        if (payload.trim()) {
+          const parsed = parseEvent(payload);
+          if (parsed !== undefined) {
+            const result = matchingResult(parsed, id);
+            if (result) return result;
+          }
+        }
+      }
+      data = [];
+      event = "";
+    } else if (line === "data" || line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""));
+    } else if (line.startsWith("event:")) {
+      event = line.slice(6).trim();
+    }
+    return undefined;
+  };
   try {
     while (true) {
       const { value, done } = await reader.read().catch(() => {
@@ -77,24 +97,19 @@ async function readEvents(
       if (done) throw new NetworkError();
       pending += decoder.decode(value, { stream: true });
       let start = 0;
-      let end: number;
-      while ((end = pending.indexOf("\n", start)) !== -1) {
-        const line = pending.slice(start, end).replace(/\r$/, "");
-        start = end + 1;
-        if (!line) {
-          if (data.length && (!event || event === "message")) {
-            const payload = data.join("\n");
-            if (payload.trim()) {
-              const result = matchingResult(parseEvent(payload), id);
-              if (result) return result;
-            }
-          }
-          data = [];
-          event = "";
-        } else if (line === "data" || line.startsWith("data:")) {
-          data.push(line.slice(5).replace(/^ /, ""));
-        } else if (line.startsWith("event:")) {
-          event = line.slice(6).trim();
+      for (let i = 0; i < pending.length; i++) {
+        const code = pending.charCodeAt(i);
+        if (code === 10) {
+          const result = handleLine(pending.slice(start, i));
+          if (result) return result;
+          start = i + 1;
+        } else if (code === 13) {
+          // Wait for the next chunk if \r is the last char so \r\n splits cleanly.
+          if (i + 1 === pending.length) break;
+          const result = handleLine(pending.slice(start, i));
+          if (result) return result;
+          if (pending.charCodeAt(i + 1) === 10) i++;
+          start = i + 1;
         }
       }
       pending = pending.slice(start);
@@ -172,17 +187,16 @@ export async function post(
   signal?.addEventListener("abort", interrupt, { once: true });
   const timer = setTimeout(
     () => controller.abort(new NetworkError()),
-    timeoutMs ?? (message.method === "tools/call" ? 60_000 : 30_000),
+    timeoutMs ?? (message.method === "tools/call" ? 60_000 : 45_000),
   );
   try {
     // An injected fetcher or stream might not honor the signal itself.
     const aborted = new Promise<never>((_, reject) => {
       controller.signal.onabort = () => reject(controller.signal.reason);
     });
-    return await Promise.race([
-      send(endpoint, headers, message, fetcher, controller.signal),
-      aborted,
-    ]);
+    const sending = send(endpoint, headers, message, fetcher, controller.signal);
+    sending.catch(() => {});
+    return await Promise.race([sending, aborted]);
   } finally {
     clearTimeout(timer);
     controller.signal.onabort = null;

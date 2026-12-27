@@ -43,3 +43,30 @@ it.each([
     : VERSION;
   expect(log.mock.calls).toEqual([[expected]]);
 });
+
+it("ignores stdout EPIPE without overriding the process exit code", async () => {
+  vi.resetModules();
+  const listeners: Record<string, (err: NodeJS.ErrnoException) => void> = {};
+  const exit = vi.fn();
+  vi.stubGlobal("process", {
+    ...process,
+    argv: ["node", "crisper", "--version"],
+    exit,
+    stdout: {
+      on: (event: string, fn: (err: NodeJS.ErrnoException) => void) => {
+        listeners[event] = fn;
+      },
+    },
+  });
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  await import("../src/crisper.js");
+  const epipe: NodeJS.ErrnoException = Object.assign(new Error("broken pipe"), {
+    code: "EPIPE",
+  });
+  expect(() => listeners.error?.(epipe)).not.toThrow();
+  expect(exit).not.toHaveBeenCalled();
+  const other: NodeJS.ErrnoException = Object.assign(new Error("boom"), {
+    code: "EIO",
+  });
+  expect(() => listeners.error?.(other)).toThrow("boom");
+});

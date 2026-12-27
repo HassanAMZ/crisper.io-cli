@@ -75,7 +75,7 @@ describe("Streamable HTTP", () => {
           id: expect.any(Number),
           method: "initialize",
           params: {
-            protocolVersion: "2025-03-26",
+            protocolVersion: "2025-06-18",
             capabilities: {},
             clientInfo: { name: "crisperio-cli", version: VERSION },
           },
@@ -139,10 +139,11 @@ describe("Streamable HTTP", () => {
     const fetcher = server(({ method, id }, init) => {
       if (method !== "tools/call") return;
       expect(new Headers(init.headers).get("mcp-protocol-version")).toBe(
-        "2025-03-26",
+        "2025-06-18",
       );
       const bytes = new TextEncoder().encode(
         ': hello\r\n\r\ndata: {"jsonrpc":"2.0","method":"notifications/message"}\n\n' +
+          "data: not-json\r\r" +
           'data: {"jsonrpc":"2.0","id":999,"result":{}}\r\n\r\n' +
           `event: message\r\ndata: {"jsonrpc":"2.0","id":${id},\r\ndata: "result":{"content":[{"type":"text","text":"café"}]}}\r\n\r\n`,
       );
@@ -212,6 +213,19 @@ describe("Streamable HTTP", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it("rejects unsupported protocol versions during initialize", async () => {
+    const fetcher = server(({ method, id }) =>
+      method === "initialize"
+        ? Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { protocolVersion: "1999-01-01" },
+          })
+        : undefined,
+    );
+    await expect(call(fetcher)).rejects.toThrow("Unsupported MCP protocol");
+  });
+
   it("maps an in-flight user abort to INTERRUPTED", async () => {
     const controller = new AbortController();
     const fetcher = server(({ method }) => {
@@ -222,7 +236,11 @@ describe("Streamable HTTP", () => {
     });
     await expect(
       call(fetcher, { signal: controller.signal, write: true }),
-    ).rejects.toMatchObject({ code: "INTERRUPTED", exit: 130 });
+    ).rejects.toMatchObject({
+      code: "INTERRUPTED",
+      exit: 130,
+      next: expect.stringContaining("crisper sites status"),
+    });
   });
 
   it("leaves no caller listeners or cancellation requests after 200 calls", async () => {

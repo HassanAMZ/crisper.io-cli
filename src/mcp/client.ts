@@ -223,7 +223,12 @@ function legacyCode(text: string): string | null {
   return LEGACY[text] ?? null;
 }
 
-const PROTOCOL_VERSION = "2025-03-26";
+const PROTOCOL_VERSION = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+]);
 
 type Connection = {
   endpoint: string;
@@ -231,8 +236,8 @@ type Connection = {
   nextId: number;
 };
 
-// Only session metadata survives a POST. The next caller supplies its own
-// fetcher, abort signal and deadline, including on a reused connection.
+// Only session metadata survives a POST. Once opened, each subsequent call on
+// a reused connection supplies its own fetcher, abort signal and deadline.
 const connections = new Map<string, Promise<Connection>>();
 
 export async function closeConnections() {
@@ -266,11 +271,16 @@ async function openConnection(
   );
   const session = init.headers.get("mcp-session-id");
   const version = init.result.protocolVersion;
+  if (
+    version !== undefined &&
+    (typeof version !== "string" || !SUPPORTED_PROTOCOL_VERSIONS.has(version))
+  )
+    throw new Error("Unsupported MCP protocol version");
   const negotiated = {
     ...headers,
     ...(session ? { "mcp-session-id": session } : {}),
     "mcp-protocol-version":
-      typeof version === "string" && version ? version : PROTOCOL_VERSION,
+      typeof version === "string" ? version : PROTOCOL_VERSION,
   };
   await post(
     endpoint,
