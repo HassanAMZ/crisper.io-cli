@@ -46,6 +46,41 @@ export function isConnectFailure(error: unknown): boolean {
 export const CONNECT_RETRY_DELAYS_MS = [1_000, 3_000];
 
 /**
+ * The same waits when this computer itself refused the connection: nothing is
+ * listening on that port, and no network is involved that might recover.
+ */
+export const LOOPBACK_REFUSED_DELAYS_MS = [50, 150];
+
+/** As `URL.hostname` spells them: lower case, IPv6 in brackets. */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function isLoopback(input: Parameters<typeof fetch>[0]): boolean {
+  try {
+    const url = input instanceof Request ? input.url : String(input);
+    return LOOPBACK_HOSTS.has(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `localhost` is tried on ::1 and 127.0.0.1; when both fail, the cause is an
+ * AggregateError that carries only the first one's code, so check every one.
+ */
+function isRefused(error: unknown): boolean {
+  const cause = (
+    error as { cause?: { code?: unknown; errors?: unknown } } | null
+  )?.cause;
+  if (cause?.code !== "ECONNREFUSED") return false;
+  return (
+    !Array.isArray(cause.errors) ||
+    cause.errors.every(
+      (e: { code?: unknown } | null) => e?.code === "ECONNREFUSED",
+    )
+  );
+}
+
+/**
  * Some networks drop the first connection to a host now and then. Try up to
  * three times when no connection was made; anything else is returned as is.
  */
@@ -58,7 +93,11 @@ export function retryingFetch(
       try {
         return await fetcher(input, init);
       } catch (error) {
-        const delay = CONNECT_RETRY_DELAYS_MS[attempt];
+        const delays =
+          isRefused(error) && isLoopback(input)
+            ? LOOPBACK_REFUSED_DELAYS_MS
+            : CONNECT_RETRY_DELAYS_MS;
+        const delay = delays[attempt];
         if (
           delay === undefined ||
           !isConnectFailure(error) ||

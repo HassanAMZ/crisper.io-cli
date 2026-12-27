@@ -42,12 +42,25 @@ export function validateDomain(domain: string) {
     });
 }
 
+/**
+ * Drops everything from the first `/`. Only the last line is searched, as the
+ * regex `/\/.*$/` did: a value with a line break in its path stays invalid
+ * instead of being cut down to a valid domain. That regex took quadratic time.
+ */
+function withoutPath(value: string): string {
+  const lastBreak = Math.max(
+    ...["\n", "\r", "\u2028", "\u2029"].map((ch) => value.lastIndexOf(ch)),
+  );
+  const slash = value.indexOf("/", lastBreak + 1);
+  return slash === -1 ? value : value.slice(0, slash);
+}
+
 /** `example.com`, `https://www.example.com/` and `EXAMPLE.com` name the same site. */
 export function normalizeDomain(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/\/.*$/, "")
-    .replace(/^www\./, "");
+  return withoutPath(
+    value
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, ""),
+  ).replace(/^www\./, "");
 }

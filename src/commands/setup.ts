@@ -728,7 +728,7 @@ export async function integrationsConnect(
   };
   if (flags.pixel) {
     const accessToken = flags.tokenStdin
-      ? await ctx.prompter.stdin()
+      ? await ctx.prompter.stdin(ctx.signal)
       : await ctx.prompter.secret("API access token (hidden): ");
     if (accessToken.length < 20)
       throw new CliError(
@@ -740,7 +740,7 @@ export async function integrationsConnect(
     input.accessToken = accessToken;
   } else if (update || !flags.integration || flags.configurationStdin) {
     const raw = flags.configurationStdin
-      ? await ctx.prompter.stdin()
+      ? await ctx.prompter.stdin(ctx.signal)
       : await ctx.prompter.secret(
           "Full provider configuration JSON (hidden; see integrations --help): ",
         );
