@@ -277,6 +277,7 @@ describe("retryingFetch delays", () => {
   async function waits(
     input: Parameters<typeof fetch>[0],
     fetcher: typeof fetch,
+    expectedCalls = 3,
   ) {
     const delays: number[] = [];
     let calls = 0;
@@ -287,7 +288,7 @@ describe("retryingFetch delays", () => {
     await expect(
       retryingFetch(counted, async (ms) => void delays.push(ms))(input),
     ).rejects.toThrow("fetch failed");
-    expect(calls).toBe(3);
+    expect(calls).toBe(expectedCalls);
     return delays;
   }
   const failing = (cause: unknown) =>
@@ -356,16 +357,22 @@ describe("retryingFetch delays", () => {
   });
 
   it("needs every localhost address to have refused", async () => {
-    const both = (second: string) =>
+    const both = (second: string, syscall?: string) =>
       failing(
         Object.assign(
-          new AggregateError([{ code: "ECONNREFUSED" }, { code: second }]),
+          new AggregateError([
+            { code: "ECONNREFUSED", syscall: "connect" },
+            { code: second, syscall },
+          ]),
           { code: "ECONNREFUSED" },
         ),
       );
     const url = "http://localhost:9";
     expect(await waits(url, both("ECONNREFUSED"))).toEqual([50, 150]);
-    expect(await waits(url, both("ETIMEDOUT"))).toEqual([1_000, 3_000]);
+    expect(await waits(url, both("ETIMEDOUT", "connect"))).toEqual([1_000, 3_000]);
+    // An ambiguous or post-connect timeout could have followed a write.
+    expect(await waits(url, both("ETIMEDOUT"), 1)).toEqual([]);
+    expect(await waits(url, both("ETIMEDOUT", "read"), 1)).toEqual([]);
   });
 });
 
