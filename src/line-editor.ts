@@ -1,4 +1,4 @@
-import { cut, readRaw } from "./raw-input.js";
+import { cut, dropLastChar, readRaw, writeTerminal } from "./raw-input.js";
 
 /**
  * The interactive prompt's input line. As you type, the commands that match
@@ -140,7 +140,7 @@ export function edit(
   if (typeof key === "object") return typing(state.text + key.text);
   switch (key) {
     case "erase":
-      return typing(state.text.slice(0, -1));
+      return typing(dropLastChar(state.text));
     case "eraseWord":
       return typing(state.text.replace(/\S+\s*$/, ""));
     case "clear":
@@ -277,6 +277,8 @@ export function readLine(
     let drawn = {
       text: "",
       at: 0,
+      /** Physical cursor row from the last draw (independent of later resize or pending-wrap edge). */
+      cursorRow: 0,
       columns: 0,
       /** Rows under the text. */
       below: 0,
@@ -303,7 +305,7 @@ export function readLine(
           : "";
       const from =
         kept === drawn.text ? drawn.at : advance(promptEnd, kept, columns);
-      const up = row(drawn.at) - row(from);
+      const up = drawn.cursorRow - row(from);
       // With nothing under the text the cursor hasn't moved since writing it,
       // so more can follow without knowing where that is.
       const inPlace = kept === drawn.text && drawn.below === 0 && !drawn.newRow;
@@ -316,7 +318,7 @@ export function readLine(
       const added = over ? prompt + text : text.slice(kept.length);
       const at = advance(over ? 0 : from, added, columns);
       let out = over
-        ? `${move(row(drawn.at), 0)}\u001b[J${added}`
+        ? `${move(drawn.cursorRow, 0)}\u001b[J${added}`
         : inPlace
           ? added
           : `${from === drawn.at ? "" : move(up, from % columns)}\u001b[J${added}`;
@@ -327,7 +329,21 @@ export function readLine(
       if (newRow) out += " \r";
       if (lines.length)
         out += `\n${lines.map((l) => (color ? dim(l) : l)).join("\n")}${move(lines.length, at % columns)}`;
-      drawn = { text, at, columns, below: lines.length, plain, newRow };
+      // When text ends at an exact column boundary without forcing a wrap,
+      // the terminal keeps the physical cursor on the previous row's right margin.
+      const cursorRow =
+        at > 0 && at % columns === 0 && !newRow
+          ? at / columns - 1
+          : Math.floor(at / columns);
+      drawn = {
+        text,
+        at,
+        cursorRow,
+        columns,
+        below: lines.length,
+        plain,
+        newRow,
+      };
       return out;
     };
     const draw = () => {
@@ -351,12 +367,18 @@ export function readLine(
       });
     };
 
-    const finish = (value: string | null) => {
+    const finish = (value: string | null, disconnected = false) => {
       if (burst) clearImmediate(burst);
-      // Leave the typed line on screen, drop the suggestions under it.
-      const line = render(value && value !== "\u0003" ? value : state.text, []);
-      output.write(drawn.newRow ? line : `${line}\n`);
-      release();
+      try {
+        // Leave the typed line on screen, drop the suggestions under it.
+        const line = render(
+          value && value !== "\u0003" ? value : state.text,
+          [],
+        );
+        writeTerminal(output, drawn.newRow ? line : `${line}\n`, disconnected);
+      } finally {
+        release();
+      }
       resolve(value);
     };
     const onData = (chunk: string) => {
@@ -367,7 +389,7 @@ export function readLine(
       }
       redraw();
     };
-    const release = readRaw(input, onData, () => finish(null));
+    const release = readRaw(input, onData, () => finish(null, true));
     draw();
   });
 }

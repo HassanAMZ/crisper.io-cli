@@ -4,7 +4,7 @@ import { CliError, EXIT } from "./errors.js";
 import { viaRunner } from "./invocation.js";
 import { shellArg } from "./output.js";
 import { type Choice, pick } from "./picker.js";
-import { readRaw } from "./raw-input.js";
+import { dropLastChar, readRaw, writeTerminal } from "./raw-input.js";
 
 /**
  * Reading from the person at the terminal. Secrets are read with echo off and
@@ -71,9 +71,12 @@ export const terminal: Prompter = {
       let value = "";
       let partial = "";
       let partialAt = 0;
-      const done = (result: string | null) => {
-        release();
-        process.stderr.write("\n");
+      const done = (result: string | null, disconnected = false) => {
+        try {
+          writeTerminal(process.stderr, "\n", disconnected);
+        } finally {
+          release();
+        }
         if (result === null)
           reject(
             new CliError("INTERRUPTED", "Cancelled.", {
@@ -83,9 +86,11 @@ export const terminal: Prompter = {
         else resolve(result.trim());
       };
       const onData = (chunk: string) => {
-        // A lone Esc keypress is not the start of what's typed after it.
-        let text =
-          Date.now() - partialAt < PARTIAL_MS ? partial + chunk : chunk;
+        // A lone Esc keypress expires after PARTIAL_MS, but an already-started
+        // CSI/SS3 sequence (`ESC[` or `ESCO`) stays buffered across slow chunks.
+        const keepPartial =
+          partial.length >= 2 || Date.now() - partialAt < PARTIAL_MS;
+        let text = keepPartial ? partial + chunk : chunk;
         partial = PARTIAL_ESCAPE.exec(text)?.[0] ?? "";
         partialAt = Date.now();
         text = text.slice(0, text.length - partial.length);
@@ -93,11 +98,11 @@ export const terminal: Prompter = {
           if (ch === "\r" || ch === "\n") return done(value);
           // Ctrl-C or Ctrl-D cancels.
           if (ch === "\u0003" || ch === "\u0004") return done(null);
-          if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+          if (ch === "\u007f" || ch === "\b") value = dropLastChar(value);
           else if (ch >= " ") value += ch;
         }
       };
-      const release = readRaw(input, onData, () => done(null));
+      const release = readRaw(input, onData, () => done(null, true));
     });
   },
   async stdin() {

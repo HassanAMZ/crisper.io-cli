@@ -4,6 +4,61 @@
  */
 
 const SIGNALS = ["SIGTERM", "SIGHUP"] as const;
+const DISCONNECTED = new Set(["EIO", "EPIPE", "EBADF"]);
+
+/**
+ * Write to a terminal stream, tolerating a disconnected TTY (`EIO`/`EPIPE`/`EBADF`)
+ * during terminal-loss cleanup without leaving lingering error listeners.
+ */
+export function writeTerminal(
+  output: NodeJS.WriteStream,
+  text: string,
+  tolerateDisconnect = false,
+): void {
+  if (!tolerateDisconnect) {
+    output.write(text);
+    return;
+  }
+  if (output.destroyed || !output.writable) return;
+  const ignore = (err: NodeJS.ErrnoException) => {
+    if (err.code && DISCONNECTED.has(err.code)) {
+      cleanup();
+      return;
+    }
+    cleanup();
+    if (output.listenerCount("error") === 0) throw err;
+  };
+  let timer: NodeJS.Timeout | undefined;
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    output.removeListener?.("error", ignore);
+  };
+  output.prependListener?.("error", ignore);
+  // Keep the guard across libuv's next I/O poll turn where PTY EIO fires.
+  timer = setTimeout(cleanup, 50);
+  timer.unref?.();
+  try {
+    output.write(text);
+  } catch (err) {
+    cleanup();
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (!code || !DISCONNECTED.has(code)) throw err;
+  }
+}
+
+/** Remove the last Unicode scalar value, never splitting a UTF-16 surrogate pair. */
+export function dropLastChar(text: string): string {
+  if (text.length === 0) return text;
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xdc00 && last <= 0xdfff && text.length >= 2) {
+    const prev = text.charCodeAt(text.length - 2);
+    if (prev >= 0xd800 && prev <= 0xdbff) return text.slice(0, -2);
+  }
+  return text.slice(0, -1);
+}
 
 /**
  * Send raw input to `onData`. `onLost` runs when there will be no more of it:
@@ -21,8 +76,13 @@ export function readRaw(
   const lost = () => {
     if (released) return;
     // The caller has nothing to release until this function has returned.
-    if (started) onLost();
-    else process.nextTick(lost);
+    if (started) {
+      try {
+        onLost();
+      } finally {
+        release();
+      }
+    } else process.nextTick(lost);
   };
   const onSignal = (signal: NodeJS.Signals) => {
     lost();

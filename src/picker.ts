@@ -1,5 +1,5 @@
 import { CliError, EXIT } from "./errors.js";
-import { cut, readRaw } from "./raw-input.js";
+import { cut, dropLastChar, readRaw, writeTerminal } from "./raw-input.js";
 
 /**
  * An arrow-key list on stderr: ↑/↓ move, Enter or Space chooses, typing
@@ -94,7 +94,7 @@ export function step(
   }
   if (key === "skip" || key === "cancel") return { state, done: null };
   const filter =
-    key === "erase" ? state.filter.slice(0, -1) : state.filter + key.text;
+    key === "erase" ? dropLastChar(state.filter) : state.filter + key.text;
   return { state: { cursor: 0, filter } };
 }
 
@@ -161,12 +161,15 @@ export function pick(
       }
       draw();
     };
-    const finish = (value: string | null) => {
-      output.write(`${cleared()}\u001b[?25h`);
-      release();
+    const finish = (value: string | null, disconnected = false) => {
+      try {
+        writeTerminal(output, `${cleared()}\u001b[?25h`, disconnected);
+      } finally {
+        release();
+      }
       resolve(value);
     };
-    const release = readRaw(input, onData, () => finish(null));
+    const release = readRaw(input, onData, () => finish(null, true));
     draw("\u001b[?25l");
   });
 }

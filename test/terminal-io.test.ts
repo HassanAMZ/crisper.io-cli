@@ -34,7 +34,7 @@ class Screen {
   row = 0;
   col = 0;
   constructor(
-    readonly columns: number,
+    public columns: number,
     readonly rows: number,
   ) {}
   private get top() {
@@ -254,7 +254,7 @@ describe("the input line on screen", () => {
       // Fixed seed, so a failure repeats.
       let seed = columns;
       const next = (n: number) =>
-        (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) % n;
+        ((seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0) % n);
       const keys = [
         ..."dns recordsx",
         "\u007f",
@@ -293,6 +293,40 @@ describe("the input line on screen", () => {
       await fresh;
     },
   );
+  it("does not erase prior output when editing wide chars at an exact column edge or after resize", async () => {
+    setSize(6, 20);
+    screen.write("PRIOR\n");
+    const line = readLine("> ", [], []);
+    stdin.type("中文");
+    await turn();
+    stdin.type("\u007f");
+    await turn();
+    stdin.type("\r");
+    expect(await line).toBe("中");
+    expect(screen.text()[0]).toBe("PRIOR");
+
+    // Shrink terminal width mid-edit (18 -> 8) without reflow and without erasing prior line.
+    setSize(18, 20);
+    screen.write("KEEP\n");
+    const line2 = readLine("> ", [], []);
+    stdin.type("abcdefghij");
+    await turn();
+    screen.columns = 8;
+    Object.defineProperty(process.stderr, "columns", {
+      value: 8,
+      configurable: true,
+    });
+    stdin.type("\u007f\r");
+    expect(await line2).toBe("abcdefghi");
+    expect(screen.text()[0]).toBe("KEEP");
+  });
+
+  it("drops an entire surrogate pair on backspace", async () => {
+    setSize(40, 20);
+    const line = readLine("> ", [], []);
+    stdin.type("a😀\u007f\r");
+    expect(await line).toBe("a");
+  });
 });
 
 describe("the hidden prompt", () => {
@@ -396,4 +430,33 @@ describe("when the terminal goes away", () => {
       expect(stdin.raw).toBe(false);
     },
   );
+
+  it("tolerates EIO on disconnected stderr during terminal-loss cleanup", async () => {
+    const origWrite = process.stderr.write;
+    const eio = Object.assign(new Error("write EIO"), { code: "EIO" });
+    const answer = readLine("> ", [], []);
+    (process.stderr as { write: unknown }).write = () => {
+      throw eio;
+    };
+    try {
+      stdin.emit("end");
+      expect(await answer).toBeNull();
+      expect(stdin.raw).toBe(false);
+    } finally {
+      (process.stderr as { write: unknown }).write = origWrite;
+    }
+  });
+
+  it("keeps buffered CSI sequences across >100ms chunk delays and erases emoji cleanly in secret()", async () => {
+    vi.useFakeTimers();
+    try {
+      const answer = terminal.secret("Token: ");
+      stdin.type("\u001b[20");
+      vi.advanceTimersByTime(150);
+      stdin.type("0~sec😀\u007fret\u001b[201~\r");
+      expect(await answer).toBe("secret");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
