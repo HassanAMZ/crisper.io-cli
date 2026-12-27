@@ -363,6 +363,8 @@ export async function eventsList(
 
 const MAX_WAIT_MINUTES = 10;
 const POLL_MS = 60_000;
+/** Timers wake a few ms late; the poll due exactly at the deadline must still run. */
+const TIMER_SLACK_MS = 1_000;
 
 /**
  * Did Crisper receive a test Purchase or Lead? Asks Stape live; with --wait,
@@ -373,8 +375,10 @@ const POLL_MS = 60_000;
  * skew (from `checkedAt`); each later poll asks far enough back
  * to reach it, and an event older than it never counts. A retryable error
  * (the shared 6-a-minute live limit, a brief outage) waits and tries again
- * within the deadline. Exit 0 found, 6 not found, 7 when Stape's answer was
- * partial so absence can't be told.
+ * within the deadline: after the server's Retry-After when that comes before
+ * the next minute's poll (once per minute at most), else on that poll. Exit 0
+ * found, 6 not found, 7 when Stape's answer was partial so absence can't be
+ * told.
  */
 export async function eventsVerify(
   ctx: CommandContext,
@@ -418,6 +422,9 @@ export async function eventsVerify(
   let partialSeen = false;
   let lastError: CliError | null = null;
   let slot = 0;
+  // One early retry per slot, so a server repeating a short Retry-After can't
+  // turn the wait into a tight loop.
+  let retriedEarly = false;
   while (true) {
     if (ctx.signal.aborted) throw interrupted();
     const sinceMinutes =
@@ -473,16 +480,23 @@ export async function eventsVerify(
       lastError = error;
       retryAfterMs = (error.retryAfterSeconds ?? 0) * 1000;
     }
-    // Next slot on the once-a-minute grid. A slow request can't add an extra
-    // poll: missed slots are skipped, and never sooner than the server asked.
-    slot += 1;
-    let nextAt = started + slot * POLL_MS;
     const earliest = ctx.now() + retryAfterMs;
-    while (earliest - nextAt >= POLL_MS) {
+    let nextAt = started + (slot + 1) * POLL_MS;
+    if (retryAfterMs > 0 && !retriedEarly && earliest < nextAt) {
+      // The server said when to come back, sooner than the next slot.
+      retriedEarly = true;
+      nextAt = earliest;
+    } else {
+      // Next slot on the once-a-minute grid. A slow request can't add an extra
+      // poll: missed slots are skipped, and never sooner than the server asked.
       slot += 1;
-      nextAt += POLL_MS;
+      retriedEarly = false;
+      while (earliest - nextAt >= POLL_MS) {
+        slot += 1;
+        nextAt += POLL_MS;
+      }
+      nextAt = Math.max(nextAt, earliest);
     }
-    nextAt = Math.max(nextAt, earliest);
     if (nextAt > deadline) break;
     ctx.writer.err(
       lastError
@@ -491,8 +505,9 @@ export async function eventsVerify(
     );
     await ctx.sleep(Math.max(0, nextAt - ctx.now()));
     if (ctx.signal.aborted) throw interrupted();
-    // A slow request or sleep can still overrun the deadline: check real time.
-    if (ctx.now() > deadline) break;
+    // A stalled sleep (a closed laptop) can still overrun the deadline: check
+    // real time, allowing for a timer that wakes slightly late.
+    if (ctx.now() > deadline + TIMER_SLACK_MS) break;
   }
   if (lastError) throw lastError;
   const windowText = `in the last ${since} minute${since === 1 ? "" : "s"} before this check`;
