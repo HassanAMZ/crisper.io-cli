@@ -98,6 +98,16 @@ describe("session access", () => {
     expect(get).not.toHaveBeenCalled();
   });
 
+  it("reuses a replacement without a lifetime on a late 401", async () => {
+    const fetcher = vi.fn(async () => Response.json({ access_token: "at2" }));
+    const session = await loadSession(await fixture(fetcher, 0));
+    const rejectedToken = await session.accessToken();
+    const retry = { forceRefresh: true, rejectedToken };
+    expect(await session.accessToken(retry)).toBe("at2");
+    expect(await session.accessToken(retry)).toBe("at2");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it("a forced refresh adopts another writer's token instead of rejecting it", async () => {
     const fetcher = vi.fn(async () => rotated());
     const deps = await fixture(fetcher, Date.now() + 3600_000);

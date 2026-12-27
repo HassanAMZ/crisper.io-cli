@@ -371,7 +371,11 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
     const freshToken = async (latest: ConfigFile) => {
       const current = latest.profiles[config.origin];
       if (!current || !sameSignIn(current, key)) throw authRequired();
-      if (current.expiresAt - REFRESH_SKEW_MS > now()) {
+      // A token with no advertised lifetime is usable until rejected.
+      if (
+        current.expiresAt - REFRESH_SKEW_MS > now() ||
+        (current.expiresAt === 0 && rejected !== null)
+      ) {
         const fresh = await secrets.get(n.access);
         if (fresh && fresh !== rejected) {
           Object.assign(profile, current);
