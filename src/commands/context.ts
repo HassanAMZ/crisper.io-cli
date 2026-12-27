@@ -1,9 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { abortableSleep } from "../auth/device.js";
-import { type Session, loadSession, needsRefresh } from "../auth/session.js";
+import { type Session, loadSession } from "../auth/session.js";
 import { ConfigStore, KeyringStore, type SecretStore } from "../auth/store.js";
 import { type CliConfig, resolveConfig } from "../config.js";
-import { authRequired } from "../errors.js";
 import { runnerAware } from "../invocation.js";
 import { closeConnections } from "../mcp/client.js";
 import {
@@ -21,6 +20,7 @@ import type { SiteList } from "./target.js";
 export type ShellCache = {
   sites: Map<string, SiteList>;
   session?: Session;
+  signal?: AbortSignal;
   fetcher: typeof fetch;
 };
 
@@ -75,9 +75,11 @@ export function defaultContext(
 
 export async function sessionOf(ctx: CommandContext): Promise<Session> {
   const { config, secrets, configs, fetcher, now, shell } = ctx;
-  if (!shell) return loadSession({ config, secrets, configs, fetcher, now });
+  if (!shell)
+    return loadSession({ config, secrets, configs, fetcher, now, signal: ctx.signal });
 
   shell.fetcher = fetcher;
+  shell.signal = ctx.signal;
   if (shell.session) {
     // Another process may have signed out, changed accounts or switched
     // targets while we waited at the prompt. Never reuse that old session.
@@ -99,36 +101,22 @@ export async function sessionOf(ctx: CommandContext): Promise<Session> {
     secrets,
     configs,
     fetcher: (input, init) => shell.fetcher(input, init),
+    get signal() {
+      return shell.signal;
+    },
     now,
   });
-  let token: string | undefined;
+  // Session verifies the sign-in on every lookup, including mid-command.
+  // Only retain the previous token to retire connections after rotation.
+  let previous: string | undefined;
   shell.session = {
     ...session,
     async accessToken(options) {
-      if (token) {
-        // Re-check config before reusing an in-memory token so an external
-        // logout or account switch stops mid-command writes and long loops.
-        const current = (await configs.read()).profiles[config.origin];
-        if (
-          !current ||
-          current.clientId !== session.profile.clientId ||
-          current.slot !== session.profile.slot
-        ) {
-          token = undefined;
-          delete shell.session;
-          shell.sites.clear();
-          await closeConnections();
-          throw authRequired();
-        }
-      }
-      if (
-        token &&
-        (options?.forceRefresh || needsRefresh(session.profile, now()))
-      ) {
-        token = undefined;
-        await closeConnections();
-      }
-      return (token ??= await session.accessToken(options));
+      const token = await session.accessToken(options);
+      const changed = previous !== undefined && previous !== token;
+      previous = token;
+      if (changed) await closeConnections();
+      return token;
     },
   };
   return shell.session;

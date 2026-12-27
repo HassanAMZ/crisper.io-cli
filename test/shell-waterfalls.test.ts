@@ -2,7 +2,6 @@ import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
 import { saveSession } from "../src/auth/session.js";
@@ -10,6 +9,7 @@ import { ConfigStore, MemoryStore } from "../src/auth/store.js";
 import { createProgram, type ProgramDeps } from "../src/cli.js";
 import { defaultContext } from "../src/commands/context.js";
 import { matchSiteIds } from "../src/commands/key-events.js";
+import * as mcp from "../src/mcp/client.js";
 import { createShellRunner } from "../src/shell.js";
 
 const orgId = "org_0000000001";
@@ -53,7 +53,7 @@ async function fixture(defaultOrgId: string | null = orgId) {
   Object.assign(profile, { defaultOrgId, defaultSiteId: "id0" });
   await configs.write({ version: 1, profiles: { [config.origin]: profile } });
   const get = vi.spyOn(secrets, "get");
-  const close = vi.spyOn(StreamableHTTPClientTransport.prototype, "close");
+  const close = vi.spyOn(mcp, "closeConnections");
   const calls: string[] = [];
   const targets: string[] = [];
   const secret = vi.fn(async () => "{}");
@@ -214,7 +214,7 @@ it.each([
   },
 );
 
-it("uses the current fetcher and signal and detaches SDK listeners after each command", async () => {
+it("uses the current fetcher and signal and detaches abort listeners after each command", async () => {
   const h = await fixture();
   const first = new AbortController();
   expect(await h.run(status, first.signal)).toBe(0);
@@ -395,10 +395,13 @@ it("resolves 500 mixed sites in order and sends their IDs", async () => {
 it("blocks cached shell token reuse after an external logout mid-command", async () => {
   const h = await fixture();
   expect(await h.run(status)).toBe(0);
-  const before = h.calls.length;
-  await h.configs.remove();
-  expect(await h.run(status)).toBe(3);
-  expect(h.calls.length).toBe(before);
+  h.secret.mockImplementationOnce(async () => {
+    await h.configs.remove();
+    return "{}";
+  });
+  expect(await h.run(["settings", "update", "--yes"])).toBe(3);
+  expect(h.secret).toHaveBeenCalledOnce();
+  expect(h.count("update_site_settings")).toBe(0);
 });
 
 it("refuses to guess a site from a cached single-site list when a second site is added elsewhere", async () => {
