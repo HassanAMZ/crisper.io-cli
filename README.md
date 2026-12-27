@@ -123,7 +123,7 @@ every check fails it exits non-zero with the rows in `data`. Inspect
 - Each config folder keeps its own sign-in, so two folders on one computer never act as each other. This keeps sign-ins apart; it is not a wall between people who share one computer account, since any program run as that account can read its Keychain entries.
 - `crisper logout` revokes the sign-in on the server, then clears it locally. If no token was left, it says so instead of claiming a revocation.
 - Output escapes control characters, so a site name can't rewrite your terminal.
-- If a connection to Crisper can't be opened, the CLI tries twice more before giving up. Nothing has been sent at that point, so a retry can't repeat a change.
+- If a connection to Crisper can't be opened, the CLI tries twice more before giving up, or stops at once if the computer has no network at all. Nothing has been sent at that point, so a retry can't repeat a change.
 
 Config (no secrets) lives in `~/.config/crisperio/config.json`, or `CRISPER_CONFIG_DIR`. On macOS and Linux the directory and file are owner-only; on Windows they inherit your user profile's permissions, so keep `CRISPER_CONFIG_DIR` inside your own profile.
 

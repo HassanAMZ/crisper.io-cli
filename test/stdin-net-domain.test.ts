@@ -286,7 +286,11 @@ describe("retryingFetch delays", () => {
       return fetcher(...args);
     }) as typeof fetch;
     await expect(
-      retryingFetch(counted, async (ms) => void delays.push(ms))(input),
+      retryingFetch(
+        counted,
+        async (ms) => void delays.push(ms),
+        () => true,
+      )(input),
     ).rejects.toThrow("fetch failed");
     expect(calls).toBe(expectedCalls);
     return delays;

@@ -1,3 +1,5 @@
+import { networkInterfaces } from "node:os";
+
 import { abortableSleep } from "./auth/device.js";
 
 /**
@@ -42,6 +44,26 @@ export function isConnectFailure(error: unknown): boolean {
   return error instanceof TypeError && failedToConnect(error.cause);
 }
 
+/**
+ * Whether any network beyond this computer is up. Loopback and link-local
+ * addresses (a Mac keeps fe80:: ones with Wi-Fi off) reach nothing. If the
+ * list can't be read, assume there is one, so retries still happen.
+ */
+export function hasNetworkInterface(
+  interfaces?: ReturnType<typeof networkInterfaces>,
+): boolean {
+  try {
+    return Object.values(interfaces ?? networkInterfaces()).some((entries) =>
+      entries?.some(
+        ({ address, internal }) =>
+          !internal && !/^(169\.254\.|fe80:)/i.test(address),
+      ),
+    );
+  } catch {
+    return true;
+  }
+}
+
 /** Waits before the second and third tries. */
 export const CONNECT_RETRY_DELAYS_MS = [1_000, 3_000];
 
@@ -83,25 +105,29 @@ function isRefused(error: unknown): boolean {
 /**
  * Some networks drop the first connection to a host now and then. Try up to
  * three times when no connection was made; anything else is returned as is.
+ * With no network up at all, waiting won't help: fail at once.
  */
 export function retryingFetch(
   fetcher: typeof fetch,
   sleep: (ms: number, signal?: AbortSignal) => Promise<void> = abortableSleep,
+  isOnline: () => boolean = hasNetworkInterface,
 ): typeof fetch {
   return async (input, init) => {
     for (let attempt = 0; ; attempt++) {
       try {
         return await fetcher(input, init);
       } catch (error) {
+        const loopback = isLoopback(input);
         const delays =
-          isRefused(error) && isLoopback(input)
+          isRefused(error) && loopback
             ? LOOPBACK_REFUSED_DELAYS_MS
             : CONNECT_RETRY_DELAYS_MS;
         const delay = delays[attempt];
         if (
           delay === undefined ||
           !isConnectFailure(error) ||
-          init?.signal?.aborted
+          init?.signal?.aborted ||
+          (!loopback && !isOnline())
         )
           throw error;
         await sleep(delay, init?.signal ?? undefined);

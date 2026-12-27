@@ -89,7 +89,8 @@ export function toolError(
   write: boolean,
   retryAfterSeconds: number | null = null,
 ): CliError {
-  const message = safeText(text.trim().replace(WRITE_SUFFIX, ""));
+  // Only made for the codes that show it: other texts can be huge.
+  const message = () => safeText(text.trim().replace(WRITE_SUFFIX, ""));
   switch (code ?? legacyCode(text.trim())) {
     case "auth_required":
       return new CliError(
@@ -106,7 +107,7 @@ export function toolError(
     case "agent_disconnected":
       return new CliError(
         "ACCESS_DENIED",
-        message ||
+        message() ||
           "This app was disconnected from Crisper. To use it again, open /mcp/authorize on crisper.io and choose Allow again.",
         {
           exit: EXIT.denied,
@@ -127,7 +128,7 @@ export function toolError(
         next: "Run `crisper orgs use` to choose one, or pass --org.",
       });
     case "in_progress":
-      return new CliError("SERVER_ERROR", message, {
+      return new CliError("SERVER_ERROR", message(), {
         exit: EXIT.failure,
         retryable: true,
         retryAfterSeconds: 60,
@@ -154,34 +155,34 @@ export function toolError(
       );
     case "domain_taken":
     case "integration_taken":
-      return new CliError("CONFLICT", message, {
+      return new CliError("CONFLICT", message(), {
         exit: EXIT.denied,
         next: "Email support@crisper.io if this should belong to you.",
       });
     case "integration_conflict":
-      return new CliError("CONFLICT", message, {
+      return new CliError("CONFLICT", message(), {
         exit: EXIT.denied,
         next: "Review saved integrations and choose a compatible identifier or attachment.",
       });
     case "admin_required":
-      return new CliError("ACCESS_DENIED", message, {
+      return new CliError("ACCESS_DENIED", message(), {
         exit: EXIT.denied,
         next: "Ask an organization admin to make this change.",
       });
     case "confirmation_invalid":
-      return new CliError("INVALID_ARGUMENT", message, {
+      return new CliError("INVALID_ARGUMENT", message(), {
         exit: EXIT.usage,
         next: "Run the command again to get a fresh confirmation.",
       });
     case "invalid_argument":
-      return new CliError("INVALID_ARGUMENT", message, {
+      return new CliError("INVALID_ARGUMENT", message(), {
         exit: EXIT.usage,
         next: "Check the values you passed and try again.",
       });
     case "failed":
       return write
-        ? unconfirmed(message)
-        : new CliError("SERVER_ERROR", message, { exit: EXIT.failure });
+        ? unconfirmed(message())
+        : new CliError("SERVER_ERROR", message(), { exit: EXIT.failure });
     default:
       return write ? unconfirmed(null) : generic();
   }

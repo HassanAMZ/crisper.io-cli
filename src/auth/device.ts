@@ -89,8 +89,12 @@ export function abortableSleep(ms: number, signal?: AbortSignal) {
   });
 }
 
-/** Only malformed JSON is an empty answer. Stream failures are network errors. */
+/** Skip redirect bodies that may never finish. Malformed JSON is an empty answer, but stream failures are network errors. */
 export async function oauthJson(response: Response): Promise<unknown> {
+  if (response.status >= 300 && response.status < 400) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
   try {
     return await response.json();
   } catch (error) {

@@ -27,10 +27,9 @@ export function validateSite(value: string | undefined) {
 
 /** A normalized domain must be a hostname, never a URL, port, or shell text. */
 export function validateDomain(domain: string) {
-  const labels = domain.split(".");
+  const labels =
+    domain.length > 253 || /[^a-z0-9.-]/.test(domain) ? [] : domain.split(".");
   if (
-    domain.length > 253 ||
-    /[^a-z0-9.-]/.test(domain) ||
     labels.length < 2 ||
     labels.some(
       (label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),

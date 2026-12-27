@@ -162,6 +162,7 @@ export async function callWithApproval(
         false,
         "Apply this change?",
         { changes, argv },
+        ctx.signal,
       );
     } catch (error) {
       if (error instanceof CliError && error.code === "CONFIRMATION_REQUIRED") {

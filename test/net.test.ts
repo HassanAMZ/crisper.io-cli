@@ -17,6 +17,8 @@ function connectError(code: string) {
 
 describe("retryingFetch", () => {
   const noSleep = async () => {};
+  // Said outright, so these pass on a machine with no network too.
+  const online = () => true;
 
   it("retries a connection that was never made, then succeeds", async () => {
     let calls = 0;
@@ -25,7 +27,7 @@ describe("retryingFetch", () => {
       if (calls < 3) throw connectError("UND_ERR_CONNECT_TIMEOUT");
       return new Response("ok");
     }) as typeof fetch;
-    const res = await retryingFetch(fetcher, noSleep)("https://crisper.io");
+    const res = await retryingFetch(fetcher, noSleep, online)("https://crisper.io");
     expect(await res.text()).toBe("ok");
     expect(calls).toBe(3);
   });
@@ -44,7 +46,7 @@ describe("retryingFetch", () => {
       .fn<typeof fetch>()
       .mockRejectedValueOnce(error)
       .mockResolvedValueOnce(response);
-    const res = await retryingFetch(fetcher, noSleep)("https://crisper.io");
+    const res = await retryingFetch(fetcher, noSleep, online)("https://crisper.io");
     expect(res).toBe(response);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
@@ -67,7 +69,7 @@ describe("retryingFetch", () => {
       throw connectError("ECONNREFUSED");
     }) as typeof fetch;
     await expect(
-      retryingFetch(fetcher, noSleep)("https://crisper.io"),
+      retryingFetch(fetcher, noSleep, online)("https://crisper.io"),
     ).rejects.toThrow("fetch failed");
     expect(calls).toBe(3);
   });
@@ -79,7 +81,7 @@ describe("retryingFetch", () => {
       throw connectError("ECONNRESET");
     }) as typeof fetch;
     await expect(
-      retryingFetch(fetcher, noSleep)("https://crisper.io"),
+      retryingFetch(fetcher, noSleep, online)("https://crisper.io"),
     ).rejects.toThrow();
     expect(calls).toBe(1);
     expect(isConnectFailure(connectError("UND_ERR_HEADERS_TIMEOUT"))).toBe(
@@ -97,7 +99,7 @@ describe("retryingFetch", () => {
       throw connectError("ENETUNREACH");
     }) as typeof fetch;
     await expect(
-      retryingFetch(fetcher, noSleep)("https://crisper.io", {
+      retryingFetch(fetcher, noSleep, online)("https://crisper.io", {
         signal: controller.signal,
       }),
     ).rejects.toThrow();

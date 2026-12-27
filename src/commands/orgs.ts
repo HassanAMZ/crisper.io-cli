@@ -251,6 +251,7 @@ export async function orgsCreate(
     flags.yes,
     "Create this organization?",
     { changes, argv: ctx.argv ?? [] },
+    ctx.signal,
   );
   // Whether an organization was made can only be read from the list of them.
   const unconfirmed = () =>
