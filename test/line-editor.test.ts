@@ -131,6 +131,48 @@ describe("suggestions while typing", () => {
     expect(type("sites lisx\u007ft\r").submitted).toBe("sites list");
   });
 
+  it("Ctrl-W drops the last word exactly as the plain regex does", () => {
+    const erase = (text: string) =>
+      edit({ ...fresh, text }, "eraseWord", all, []).state.text;
+    const plain = (text: string) => text.replace(/\S+\s*$/, "");
+    expect(erase("sites add example.com  ")).toBe("sites add ");
+    expect(erase("word")).toBe("");
+    expect(erase("")).toBe("");
+    expect(erase(" \t ")).toBe(" \t ");
+    // Every mix of up to four of these: words, spaces, emoji, half an emoji.
+    const parts = [
+      ..."a \t\n\r\u00a0\u2003\u2028\u3000\ufeff\u200b\u00e9",
+      "\u{1f600}",
+      "\ud83d",
+      "\ude00",
+    ];
+    const texts = [""];
+    for (let from = 0, n = 0; n < 4; n++) {
+      const to = texts.length;
+      for (; from < to; from++)
+        for (const part of parts) texts.push(texts[from]! + part);
+    }
+    // And every code unit there is, before, inside and after a word.
+    for (let code = 0; code <= 0xffff; code++) {
+      const ch = String.fromCharCode(code);
+      texts.push(ch, `a${ch}`, `a b${ch}c`);
+    }
+    const wrong = texts.filter((text) => erase(text) !== plain(text));
+    expect(wrong).toEqual([]);
+  });
+
+  it("Ctrl-W is instant on a line with a huge pasted word", () => {
+    const huge = `sites add ${"x".repeat(40_000)}`;
+    // The slow one for the regex (two seconds): a word after the huge one.
+    let state: EditorState = { ...fresh, text: `${huge} --json` };
+    const started = performance.now();
+    state = type("\u0017", [], state).state;
+    expect(state.text).toBe(`${huge} `);
+    state = type("\u0017", [], state).state;
+    expect(state.text).toBe("sites add ");
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
   it("draws at most six rows, the chosen one marked, cut to the width", () => {
     const lines = suggestionLines({ ...fresh, text: "s" }, all, 60);
     expect(lines.filter((l) => l.startsWith("❯"))).toHaveLength(1);

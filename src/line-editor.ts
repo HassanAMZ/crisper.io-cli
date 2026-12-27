@@ -124,6 +124,19 @@ function search(text: string, all: Suggestion[], index: Index): Suggestion[] {
   return found;
 }
 
+/**
+ * What Ctrl-W leaves: `text.replace(/\S+\s*$/, "")`, read from the end. With
+ * another word after a long pasted one, the regex retries from every character
+ * of the long one, which takes seconds. `trimEnd` and `\s` agree on whitespace.
+ */
+function dropLastWord(text: string): string {
+  let at = text.trimEnd().length;
+  // Only spaces: there is no word to drop, so they stay.
+  if (at === 0) return text;
+  while (at > 0 && !/\s/.test(text[at - 1]!)) at--;
+  return text.slice(0, at);
+}
+
 export type EditorResult = { state: EditorState; submit?: string | null };
 
 export function edit(
@@ -142,7 +155,7 @@ export function edit(
     case "erase":
       return typing(dropLastChar(state.text));
     case "eraseWord":
-      return typing(state.text.replace(/\S+\s*$/, ""));
+      return typing(dropLastWord(state.text));
     case "clear":
       return typing("");
     case "escape":
