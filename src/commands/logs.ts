@@ -377,9 +377,10 @@ export async function logsExport(
       const next = str(d.nextCursor);
       pages += 1;
       if (next !== null && seenCursors.has(next)) {
+        const stuckEmpty = events.length === 0 && next === cursor;
         failure = new CliError(
           "SERVER_ERROR",
-          events.length === 0 && next === cursor
+          stuckEmpty
             ? "Crisper returned the same page again without rows."
             : "Crisper returned the same cursor again.",
           {
@@ -388,8 +389,9 @@ export async function logsExport(
             next: "Try again in a few minutes, or use a shorter window or a filter.",
           },
         );
-        // Resuming from any cursor in the cycle would repeat rows.
-        cursor = null;
+        // An empty stuck page added no rows, so resuming from that cursor
+        // stays safe; a nonempty or multi-page cycle would repeat rows.
+        if (!stuckEmpty) cursor = null;
         break;
       }
       if (next !== null) seenCursors.add(next);

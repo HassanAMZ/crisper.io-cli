@@ -3096,6 +3096,8 @@ describe("0.0.8: logs list, export and stats", () => {
       ),
     ).toBe(1);
     expect(h.json().error.message).toContain("same page again");
+    expect(h.json().data.nextCursor).toBe("stuck");
+    expect(h.json().error.next).toContain("--cursor stuck");
     expect(h.calls.filter((c) => c.name === "list_events")).toHaveLength(2);
     expect((await readFile(file, "utf8")).trim().split("\n")).toHaveLength(1);
   });
