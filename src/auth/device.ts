@@ -89,15 +89,24 @@ export function abortableSleep(ms: number, signal?: AbortSignal) {
   });
 }
 
+/** Only malformed JSON is an empty answer. Stream failures are network errors. */
+export async function oauthJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
 async function postForm(
   url: string,
   fields: Record<string, string>,
   fetcher: typeof fetch,
   signal?: AbortSignal,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  let response: Response;
   try {
-    response = await fetcher(url, {
+    const response = await fetcher(url, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -108,15 +117,11 @@ async function postForm(
       redirect: "manual",
       signal: oauthSignal(signal),
     });
+    return { status: response.status, body: record(await oauthJson(response)) };
   } catch (error) {
     if (signal?.aborted) throw cancelled();
     throw error instanceof CliError ? error : network(new URL(url).host);
   }
-  const body: unknown = await response.json().catch(() => ({}));
-  return {
-    status: response.status,
-    body: record(body),
-  };
 }
 
 export async function requestDeviceCode(

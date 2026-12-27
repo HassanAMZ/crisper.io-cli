@@ -67,4 +67,5 @@ export const sessionOf = (ctx: CommandContext): Promise<Session> =>
     configs: ctx.configs,
     fetcher: ctx.fetcher,
     now: ctx.now,
+    signal: ctx.signal,
   });

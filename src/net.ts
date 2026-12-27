@@ -12,15 +12,23 @@ const CONNECT_FAILURES = new Set([
   "EAI_AGAIN",
   "ENETUNREACH",
   "EHOSTUNREACH",
+  "ETIMEDOUT",
+  "ENETDOWN",
+  "EHOSTDOWN",
 ]);
 
+function failedToConnect(cause: unknown): boolean {
+  // Dual-stack connection attempts can fail differently on IPv4 and IPv6.
+  if (cause instanceof AggregateError)
+    return cause.errors.length > 0 && cause.errors.every(failedToConnect);
+  const error = cause as NodeJS.ErrnoException | null;
+  if (!error?.code || !CONNECT_FAILURES.has(error.code)) return false;
+  // A timeout during a read or write may follow a successful request.
+  return error.code !== "ETIMEDOUT" || error.syscall === "connect";
+}
+
 export function isConnectFailure(error: unknown): boolean {
-  const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-  return (
-    error instanceof TypeError &&
-    typeof code === "string" &&
-    CONNECT_FAILURES.has(code)
-  );
+  return error instanceof TypeError && failedToConnect(error.cause);
 }
 
 /** Waits before the second and third tries. */
@@ -101,7 +109,9 @@ export function spinner(
     const delay = setTimeout(() => {
       draw();
       ticker = setInterval(draw, 80);
+      ticker.unref?.();
     }, SPINNER_DELAY_MS);
+    delay.unref?.();
     const stop = (line: string) => {
       clearTimeout(delay);
       clearInterval(ticker);
