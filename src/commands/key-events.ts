@@ -1,6 +1,7 @@
 import type { Session } from "../auth/session.js";
 import { CliError, EXIT } from "../errors.js";
 import type { CommandContext } from "./context.js";
+import { KEY_EVENTS_TOOLS } from "./options.js";
 import { approvalFlagsOrThrow, callWithApproval } from "./settings.js";
 import {
   type TargetFlags,
@@ -19,14 +20,7 @@ type Flags = TargetFlags & {
   confirmation?: string;
 };
 
-/** The command's own tool for each key-events command (see tool-map.ts). */
-export const KEY_EVENTS_TOOLS = {
-  get: "get_key_events",
-  update: "update_key_events",
-  default: "get_new_site_key_events",
-  "set-default": "update_new_site_key_events",
-  apply: "update_key_events_for_sites",
-} as const;
+export { KEY_EVENTS_TOOLS };
 
 export type KeyEventsOperation = keyof typeof KEY_EVENTS_TOOLS;
 

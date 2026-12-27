@@ -41,3 +41,13 @@ export function validateDomain(domain: string) {
       next: "Use a hostname such as example.com, with at least one dot and no leading or trailing hyphens in its labels.",
     });
 }
+
+/** `example.com`, `https://www.example.com/` and `EXAMPLE.com` name the same site. */
+export function normalizeDomain(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "")
+    .replace(/^www\./, "");
+}

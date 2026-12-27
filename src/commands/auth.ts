@@ -15,14 +15,7 @@ import { CliError, EXIT } from "../errors.js";
 import { waiting } from "../net.js";
 import { type Envelope, safeText } from "../output.js";
 import { type CommandContext, sessionOf } from "./context.js";
-import {
-  type Organization,
-  canChoose,
-  chooseOrganization,
-  fetchOrganizations,
-  orgsTable,
-} from "./orgs.js";
-import { siteAfterChoosingOrg } from "./target.js";
+import type { Organization } from "./orgs.js";
 
 const depsOf = (ctx: CommandContext): SessionDeps => ({
   config: ctx.config,
@@ -62,6 +55,9 @@ export async function login(
   ctx: CommandContext,
   options: { browser: boolean },
 ) {
+  const { canChoose, chooseOrganization, fetchOrganizations, orgsTable } =
+    await import("./orgs.js");
+  const { siteAfterChoosingOrg } = await import("./target.js");
   const clientId = requireClientId(ctx.config);
   const deps = depsOf(ctx);
   // The previous sign-in's choices, kept only if the same person signs in again.

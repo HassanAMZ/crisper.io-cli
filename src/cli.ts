@@ -1,5 +1,6 @@
 import { Command, CommanderError } from "commander";
 
+import type { Session } from "./auth/session.js";
 import {
   EXAMPLES,
   EXIT_CODES,
@@ -7,55 +8,12 @@ import {
   commandTree,
   subcommands,
 } from "./command-tree.js";
-import { login, logout, status } from "./commands/auth.js";
-import {
-  type CommandContext,
-  defaultContext,
-  sessionOf,
-} from "./commands/context.js";
-import { docsRead, docsSearch, eventsGuide } from "./commands/docs.js";
-import {
-  KEY_EVENTS_TOOLS,
-  type KeyEventsOperation,
-  keyEventsCommand,
-} from "./commands/key-events.js";
-import { logsDrop, logsExport, logsList, logsStats } from "./commands/logs.js";
-import { type MembersRequest, membersCommand } from "./commands/members.js";
-import {
-  orgsCreate,
-  orgsList,
-  orgsUse,
-  requireOrgIdUnlessChoosing,
-} from "./commands/orgs.js";
-import { settingsCommand } from "./commands/settings.js";
-import {
-  billingCancel,
-  billingLink,
-  billingStatus,
-  dnsCheck,
-  dnsRecords,
-  eventsList,
-  eventsVerify,
-  installCheck,
-  installGuide,
-  installSnippet,
-  integrationsConnect,
-  integrationsLink,
-  integrationsList,
-} from "./commands/setup.js";
-import {
-  SITE_TYPES,
-  requireSiteUnlessChoosing,
-  sitesAdd,
-  sitesHealth,
-  sitesList,
-  sitesStatus,
-  sitesUse,
-} from "./commands/sites.js";
-import { normalizeDomain } from "./commands/target.js";
+import type { CommandContext } from "./commands/context.js";
+import type { KeyEventsOperation } from "./commands/key-events.js";
+import type { MembersRequest } from "./commands/members.js";
+import { SITE_TYPES, KEY_EVENTS_TOOLS } from "./commands/options.js";
 import { CliError, EXIT, sanitize } from "./errors.js";
 import { runnerAware } from "./invocation.js";
-import { closeConnections } from "./mcp/client.js";
 import {
   type Context,
   type Envelope,
@@ -66,8 +24,15 @@ import {
   safeJson,
   stdio,
   table,
+  versionJson,
 } from "./output.js";
-import { validateDomain, validateOrg, validateSite } from "./validation.js";
+import { COMMAND_TOOLS } from "./tool-map.js";
+import {
+  normalizeDomain,
+  validateDomain,
+  validateOrg,
+  validateSite,
+} from "./validation.js";
 import { VERSION } from "./version.js";
 
 export type Outcome = {
@@ -100,7 +65,6 @@ export function createProgram(deps: ProgramDeps = {}): {
   const writer = deps.writer ?? runnerAware(stdio);
   const signal = deps.signal ?? new AbortController().signal;
   const env = deps.env ?? process.env;
-  const makeContext = deps.context ?? defaultContext;
 
   const program = new Command("crisper")
     .description(
@@ -126,6 +90,7 @@ export function createProgram(deps: ProgramDeps = {}): {
   let exitCode: number = EXIT.ok;
   let activeCommand = program;
   let usageCommand = "crisper";
+  let usageGroup = program;
   program.hook("preAction", (_root, command) => {
     activeCommand = command;
   });
@@ -155,6 +120,7 @@ export function createProgram(deps: ProgramDeps = {}): {
   ) => {
     const mode = modeOf(argv);
     let out: Writer = writer;
+    let mcp: typeof import("./mcp/client.js") | undefined;
     let ctx: CommandContext | null = null;
     const started = performance.now();
     // Origin plus whatever org and site the command resolved before it ended.
@@ -171,9 +137,12 @@ export function createProgram(deps: ProgramDeps = {}): {
       if (name === "sites use") validateSite(activeCommand.args[0]);
       if (name === "sites add")
         validateDomain(normalizeDomain(activeCommand.args[0]!));
+      const makeContext =
+        deps.context ?? (await import("./commands/context.js")).defaultContext;
       ctx = makeContext(mode, signal);
       ctx.argv = [...argv];
       out = ctx.writer;
+      if (COMMAND_TOOLS[name]?.length) mcp = await import("./mcp/client.js");
       const outcome = await work(ctx);
       emit(
         mode,
@@ -200,7 +169,7 @@ export function createProgram(deps: ProgramDeps = {}): {
       );
       exitCode = err.exit;
     } finally {
-      await closeConnections();
+      await mcp?.closeConnections();
     }
     if (mode.timing)
       out.err(
@@ -210,24 +179,41 @@ export function createProgram(deps: ProgramDeps = {}): {
 
   let argvForRun: string[] = [];
 
+  const sessionOf = async (ctx: CommandContext) =>
+    (await import("./commands/context.js")).sessionOf(ctx);
+  const signedIn = (
+    name: string,
+    work: (ctx: CommandContext, session: Session) => Promise<Outcome>,
+  ) => run(name, argvForRun, async (ctx) => work(ctx, await sessionOf(ctx)));
+
   program
     .command("login")
     .description("sign in to Crisper in your browser")
     .option("--no-browser", "print the link and code only (SSH, containers)")
     .action((opts: { browser: boolean }) =>
-      run("login", argvForRun, (ctx) => login(ctx, opts)),
+      run("login", argvForRun, async (ctx) =>
+        (await import("./commands/auth.js")).login(ctx, opts),
+      ),
     );
 
   program
     .command("logout")
     .description("revoke this sign-in and forget it")
-    .action(() => run("logout", argvForRun, logout));
+    .action(() =>
+      run("logout", argvForRun, async (ctx) =>
+        (await import("./commands/auth.js")).logout(ctx),
+      ),
+    );
 
   const auth = program.command("auth").description("sign-in state");
   auth
     .command("status")
     .description("who is signed in on this computer")
-    .action(() => run("auth status", argvForRun, status));
+    .action(() =>
+      run("auth status", argvForRun, async (ctx) =>
+        (await import("./commands/auth.js")).status(ctx),
+      ),
+    );
 
   const orgs = program
     .command("orgs")
@@ -236,8 +222,8 @@ export function createProgram(deps: ProgramDeps = {}): {
     .command("list")
     .description("list organizations")
     .action(() =>
-      run("orgs list", argvForRun, async (ctx) =>
-        orgsList(ctx, await sessionOf(ctx)),
+      signedIn("orgs list", async (ctx, session) =>
+        (await import("./commands/orgs.js")).orgsList(ctx, session),
       ),
     );
   orgs
@@ -247,6 +233,8 @@ export function createProgram(deps: ProgramDeps = {}): {
     )
     .action((orgId: string | undefined) =>
       run("orgs use", argvForRun, async (ctx) => {
+        const { requireOrgIdUnlessChoosing, orgsUse } =
+          await import("./commands/orgs.js");
         requireOrgIdUnlessChoosing(ctx, orgId);
         return orgsUse(ctx, await sessionOf(ctx), orgId);
       }),
@@ -258,8 +246,13 @@ export function createProgram(deps: ProgramDeps = {}): {
     )
     .option("--yes", "don't ask for confirmation", false)
     .action((name: string, flags: { yes: boolean }) =>
-      run("orgs create", argvForRun, async (ctx) =>
-        orgsCreate(ctx, await sessionOf(ctx), name, flags),
+      signedIn("orgs create", async (ctx, session) =>
+        (await import("./commands/orgs.js")).orgsCreate(
+          ctx,
+          session,
+          name,
+          flags,
+        ),
       ),
     );
 
@@ -273,8 +266,13 @@ export function createProgram(deps: ProgramDeps = {}): {
   const membersRun =
     (name: string, request: (flags: { org?: string }) => MembersRequest) =>
     (flags: { org?: string }) =>
-      run(name, argvForRun, async (ctx) =>
-        membersCommand(ctx, await sessionOf(ctx), flags, request(flags)),
+      signedIn(name, async (ctx, session) =>
+        (await import("./commands/members.js")).membersCommand(
+          ctx,
+          session,
+          flags,
+          request(flags),
+        ),
       );
   orgOption(
     members.command("list").description("list members and pending invites"),
@@ -323,17 +321,6 @@ export function createProgram(deps: ProgramDeps = {}): {
         "--site <site>",
         "website ID or domain (default: `crisper sites use`)",
       );
-  const signedIn =
-    <F>(
-      fn: (
-        ctx: CommandContext,
-        session: Awaited<ReturnType<typeof sessionOf>>,
-        flags: F,
-      ) => Promise<Outcome>,
-    ) =>
-    (ctx: CommandContext, flags: F) =>
-      sessionOf(ctx).then((session) => fn(ctx, session, flags));
-
   const sites = program
     .command("sites")
     .description("websites in an organization");
@@ -342,7 +329,9 @@ export function createProgram(deps: ProgramDeps = {}): {
     .description("list websites")
     .option("--org <orgId>", "organization (default: `crisper orgs use`)")
     .action((flags: Target) =>
-      run("sites list", argvForRun, (ctx) => signedIn(sitesList)(ctx, flags)),
+      signedIn("sites list", async (ctx, session) =>
+        (await import("./commands/sites.js")).sitesList(ctx, session, flags),
+      ),
     );
   withSite(
     sites
@@ -351,11 +340,14 @@ export function createProgram(deps: ProgramDeps = {}): {
         "choose the website later commands use (none given: pick from a list)",
       ),
   ).action((site: string | undefined, flags: Target) =>
-    run("sites use", argvForRun, (ctx) => {
+    run("sites use", argvForRun, async (ctx) => {
+      const { requireSiteUnlessChoosing, sitesUse } =
+        await import("./commands/sites.js");
       const chosen = site ?? flags.site;
       requireSiteUnlessChoosing(ctx, chosen);
-      return signedIn(sitesUse)(
+      return sitesUse(
         ctx,
+        await sessionOf(ctx),
         chosen ? { ...flags, site: chosen } : flags,
       );
     }),
@@ -363,14 +355,18 @@ export function createProgram(deps: ProgramDeps = {}): {
   withSite(
     sites.command("status").description("setup progress and the next step"),
   ).action((flags: Target) =>
-    run("sites status", argvForRun, (ctx) => signedIn(sitesStatus)(ctx, flags)),
+    signedIn("sites status", async (ctx, session) =>
+      (await import("./commands/sites.js")).sitesStatus(ctx, session, flags),
+    ),
   );
   withSite(
     sites
       .command("health")
       .description("purchases and leads received today and this week"),
   ).action((flags: Target) =>
-    run("sites health", argvForRun, (ctx) => signedIn(sitesHealth)(ctx, flags)),
+    signedIn("sites health", async (ctx, session) =>
+      (await import("./commands/sites.js")).sitesHealth(ctx, session, flags),
+    ),
   );
   sites
     .command("add <domain>")
@@ -395,9 +391,12 @@ export function createProgram(deps: ProgramDeps = {}): {
           yes: boolean;
         },
       ) =>
-        run("sites add", argvForRun, (ctx) =>
-          sessionOf(ctx).then((session) =>
-            sitesAdd(ctx, session, domain, flags),
+        signedIn("sites add", async (ctx, session) =>
+          (await import("./commands/sites.js")).sitesAdd(
+            ctx,
+            session,
+            domain,
+            flags,
           ),
         ),
     );
@@ -407,8 +406,12 @@ export function createProgram(deps: ProgramDeps = {}): {
     .description("a website's subscription");
   withSite(billing.command("status").description("subscription state")).action(
     (flags: Target) =>
-      run("billing status", argvForRun, (ctx) =>
-        signedIn(billingStatus)(ctx, flags),
+      signedIn("billing status", async (ctx, session) =>
+        (await import("./commands/setup.js")).billingStatus(
+          ctx,
+          session,
+          flags,
+        ),
       ),
   );
   withSite(
@@ -419,7 +422,9 @@ export function createProgram(deps: ProgramDeps = {}): {
       )
       .option("--open", "open it in the browser", false),
   ).action((flags: Target & { open: boolean }) =>
-    run("billing link", argvForRun, (ctx) => signedIn(billingLink)(ctx, flags)),
+    signedIn("billing link", async (ctx, session) =>
+      (await import("./commands/setup.js")).billingLink(ctx, session, flags),
+    ),
   );
   withSite(
     billing
@@ -427,8 +432,8 @@ export function createProgram(deps: ProgramDeps = {}): {
       .description("cancel at the end of the current period")
       .option("--yes", "don't ask for confirmation", false),
   ).action((flags: Target & { yes: boolean }) =>
-    run("billing cancel", argvForRun, (ctx) =>
-      signedIn(billingCancel)(ctx, flags),
+    signedIn("billing cancel", async (ctx, session) =>
+      (await import("./commands/setup.js")).billingCancel(ctx, session, flags),
     ),
   );
 
@@ -438,14 +443,18 @@ export function createProgram(deps: ProgramDeps = {}): {
   withSite(
     dns.command("records").description("records to add at your DNS provider"),
   ).action((flags: Target) =>
-    run("dns records", argvForRun, (ctx) => signedIn(dnsRecords)(ctx, flags)),
+    signedIn("dns records", async (ctx, session) =>
+      (await import("./commands/setup.js")).dnsRecords(ctx, session, flags),
+    ),
   );
   withSite(
     dns
       .command("check")
       .description("verify the records now (exit 6 until verified)"),
   ).action((flags: Target) =>
-    run("dns check", argvForRun, (ctx) => signedIn(dnsCheck)(ctx, flags)),
+    signedIn("dns check", async (ctx, session) =>
+      (await import("./commands/setup.js")).dnsCheck(ctx, session, flags),
+    ),
   );
 
   const install = program.command("install").description("the tracking script");
@@ -456,15 +465,15 @@ export function createProgram(deps: ProgramDeps = {}): {
         "homepage source evidence only; no runtime or delivery proof (exit 7 if absent/unknown)",
       ),
   ).action((flags: Target) =>
-    run("install check", argvForRun, (ctx) =>
-      signedIn(installCheck)(ctx, flags),
+    signedIn("install check", async (ctx, session) =>
+      (await import("./commands/setup.js")).installCheck(ctx, session, flags),
     ),
   );
   withSite(
     install.command("snippet").description("the script to add to the website"),
   ).action((flags: Target) =>
-    run("install snippet", argvForRun, (ctx) =>
-      signedIn(installSnippet)(ctx, flags),
+    signedIn("install snippet", async (ctx, session) =>
+      (await import("./commands/setup.js")).installSnippet(ctx, session, flags),
     ),
   );
   withSite(
@@ -475,8 +484,8 @@ export function createProgram(deps: ProgramDeps = {}): {
       )
       .option("--open", "open it in the browser", false),
   ).action((flags: Target & { open: boolean }) =>
-    run("install guide", argvForRun, (ctx) =>
-      signedIn(installGuide)(ctx, flags),
+    signedIn("install guide", async (ctx, session) =>
+      (await import("./commands/setup.js")).installGuide(ctx, session, flags),
     ),
   );
 
@@ -490,8 +499,13 @@ export function createProgram(deps: ProgramDeps = {}): {
     )
     .option("--full", "also print the full rules for a coding agent", false)
     .action((action: string[], flags: { full: boolean }) =>
-      run("events guide", argvForRun, async (ctx) =>
-        eventsGuide(ctx, await sessionOf(ctx), action, flags),
+      signedIn("events guide", async (ctx, session) =>
+        (await import("./commands/docs.js")).eventsGuide(
+          ctx,
+          session,
+          action,
+          flags,
+        ),
       ),
     );
   withSite(
@@ -501,7 +515,9 @@ export function createProgram(deps: ProgramDeps = {}): {
       .option("--type <type>", "purchase or lead")
       .option("--limit <n>", "1 to 50 (default 20)"),
   ).action((flags: Target & { type?: string; limit?: string }) =>
-    run("events list", argvForRun, (ctx) => signedIn(eventsList)(ctx, flags)),
+    signedIn("events list", async (ctx, session) =>
+      (await import("./commands/setup.js")).eventsList(ctx, session, flags),
+    ),
   );
   withSite(
     events
@@ -511,8 +527,8 @@ export function createProgram(deps: ProgramDeps = {}): {
       .option("--since <minutes>", "look back this far (default 30)")
       .option("--wait <minutes>", "keep checking every minute, up to 10"),
   ).action((flags: Target & { type?: string; since?: string; wait?: string }) =>
-    run("events verify", argvForRun, (ctx) =>
-      signedIn(eventsVerify)(ctx, flags),
+    signedIn("events verify", async (ctx, session) =>
+      (await import("./commands/setup.js")).eventsVerify(ctx, session, flags),
     ),
   );
 
@@ -524,16 +540,21 @@ export function createProgram(deps: ProgramDeps = {}): {
     .description("search Crisper's guides; best page first, with an excerpt")
     .option("--limit <n>", "1 to 10 (default 5)")
     .action((words: string[], flags: { limit?: string }) =>
-      run("docs search", argvForRun, async (ctx) =>
-        docsSearch(ctx, await sessionOf(ctx), words, flags),
+      signedIn("docs search", async (ctx, session) =>
+        (await import("./commands/docs.js")).docsSearch(
+          ctx,
+          session,
+          words,
+          flags,
+        ),
       ),
     );
   docs
     .command("read <url>")
     .description("one guide in full, as Markdown, by its URL from docs search")
     .action((url: string) =>
-      run("docs read", argvForRun, async (ctx) =>
-        docsRead(ctx, await sessionOf(ctx), url),
+      signedIn("docs read", async (ctx, session) =>
+        (await import("./commands/docs.js")).docsRead(ctx, session, url),
       ),
     );
 
@@ -567,7 +588,9 @@ export function createProgram(deps: ProgramDeps = {}): {
     .option("--limit <n>", "rows per page, 1 to 100 (default 50)")
     .option("--cursor <cursor>", "continue from a previous page")
     .action((flags: Window & Filters & { limit?: string; cursor?: string }) =>
-      run("logs list", argvForRun, (ctx) => signedIn(logsList)(ctx, flags)),
+      signedIn("logs list", async (ctx, session) =>
+        (await import("./commands/logs.js")).logsList(ctx, session, flags),
+      ),
     );
   filtered(
     windowed(
@@ -601,8 +624,8 @@ export function createProgram(deps: ProgramDeps = {}): {
             cursor?: string;
           },
       ) =>
-        run("logs export", argvForRun, (ctx) =>
-          signedIn(logsExport)(ctx, flags),
+        signedIn("logs export", async (ctx, session) =>
+          (await import("./commands/logs.js")).logsExport(ctx, session, flags),
         ),
     );
   windowed(
@@ -620,7 +643,9 @@ export function createProgram(deps: ProgramDeps = {}): {
     )
     .option("--type <type>", "purchase or lead (default: both)")
     .action((flags: Window & { by?: string; type?: string }) =>
-      run("logs stats", argvForRun, (ctx) => signedIn(logsStats)(ctx, flags)),
+      signedIn("logs stats", async (ctx, session) =>
+        (await import("./commands/logs.js")).logsStats(ctx, session, flags),
+      ),
     );
   withSite(
     logs
@@ -629,7 +654,9 @@ export function createProgram(deps: ProgramDeps = {}): {
         "why leads dropped: the day it started, and platforms, sources and alerts before and after (last 12 days)",
       ),
   ).action((flags: Target) =>
-    run("logs drop", argvForRun, (ctx) => signedIn(logsDrop)(ctx, flags)),
+    signedIn("logs drop", async (ctx, session) =>
+      (await import("./commands/logs.js")).logsDrop(ctx, session, flags),
+    ),
   );
 
   for (const group of ["settings", "alerts"] as const) {
@@ -673,10 +700,12 @@ export function createProgram(deps: ProgramDeps = {}): {
               : '\nInput: {"alerts":{"personal":{"health_alerts":true,"daily_digest":false,"setup_help":true,"operational":false,"pauseAll":false},"rules":{"eventsEnabled":true,"eventsHours":24,"conversionsEnabled":true,"conversionsHours":24,"minimumHourlyEvents":0}}}. Hours: 1–168; minimum events/hour: 0–100. Omitted preferences are not written, but inherited defaults can change; read the full preview.\n',
           );
       node.action((flags) =>
-        run(`${group} ${operation}`, argvForRun, (ctx) =>
-          signedIn((c, session) => settingsCommand(c, session, flags, tool))(
+        signedIn(`${group} ${operation}`, async (ctx, session) =>
+          (await import("./commands/settings.js")).settingsCommand(
             ctx,
+            session,
             flags,
+            tool,
           ),
         ),
       );
@@ -751,10 +780,13 @@ export function createProgram(deps: ProgramDeps = {}): {
         )
         .option("--yes", "approve only the supplied --confirmation", false);
     node.action((flags) =>
-      run(`key-events ${operation}`, argvForRun, (ctx) =>
-        signedIn((c, session) =>
-          keyEventsCommand(c, session, flags, operation),
-        )(ctx, flags),
+      signedIn(`key-events ${operation}`, async (ctx, session) =>
+        (await import("./commands/key-events.js")).keyEventsCommand(
+          ctx,
+          session,
+          flags,
+          operation,
+        ),
       ),
     );
   }
@@ -792,15 +824,13 @@ export function createProgram(deps: ProgramDeps = {}): {
         )
         .option("--yes", "approve only the supplied --confirmation", false);
     node.action((flags) =>
-      run(`logs ${operation}`, argvForRun, (ctx) =>
-        signedIn((c, session) =>
-          settingsCommand(
-            c,
-            session,
-            flags,
-            operation === "resend" ? "resend_event" : "get_resend_options",
-          ),
-        )(ctx, flags),
+      signedIn(`logs ${operation}`, async (ctx, session) =>
+        (await import("./commands/settings.js")).settingsCommand(
+          ctx,
+          session,
+          flags,
+          operation === "resend" ? "resend_event" : "get_resend_options",
+        ),
       ),
     );
   }
@@ -820,8 +850,12 @@ export function createProgram(deps: ProgramDeps = {}): {
       )
       .option("--scope <scope>", "site or organization"),
   ).action((flags: Target) =>
-    run("integrations list", argvForRun, (ctx) =>
-      signedIn(integrationsList)(ctx, flags),
+    signedIn("integrations list", async (ctx, session) =>
+      (await import("./commands/setup.js")).integrationsList(
+        ctx,
+        session,
+        flags,
+      ),
     ),
   );
   withSite(
@@ -832,8 +866,12 @@ export function createProgram(deps: ProgramDeps = {}): {
       )
       .option("--open", "open it in the browser", false),
   ).action((flags: Target & { open: boolean }) =>
-    run("integrations link", argvForRun, (ctx) =>
-      signedIn(integrationsLink)(ctx, flags),
+    signedIn("integrations link", async (ctx, session) =>
+      (await import("./commands/setup.js")).integrationsLink(
+        ctx,
+        session,
+        flags,
+      ),
     ),
   );
   for (const operation of ["connect", "update"] as const) {
@@ -864,10 +902,13 @@ export function createProgram(deps: ProgramDeps = {}): {
         )
         .option("--yes", "explicitly approve the org-shared change", false),
     ).action((flags) =>
-      run(`integrations ${operation}`, argvForRun, (ctx) =>
-        signedIn((c, session) =>
-          integrationsConnect(c, session, flags, operation === "update"),
-        )(ctx, flags),
+      signedIn(`integrations ${operation}`, async (ctx, session) =>
+        (await import("./commands/setup.js")).integrationsConnect(
+          ctx,
+          session,
+          flags,
+          operation === "update",
+        ),
       ),
     );
   }
@@ -891,6 +932,7 @@ export function createProgram(deps: ProgramDeps = {}): {
     ...commandTree(program),
   ]) {
     node.exitOverride((error) => {
+      usageGroup = node;
       usageCommand = ["crisper", command].filter(Boolean).join(" ");
       throw error;
     });
@@ -917,6 +959,7 @@ export function createProgram(deps: ProgramDeps = {}): {
     argvForRun = argv;
     exitCode = EXIT.ok;
     usageCommand = "crisper";
+    usageGroup = program;
     // `--version --json`: one envelope like every other command.
     const words = argv.filter((a) => !a.startsWith("-"));
     if (
@@ -924,18 +967,7 @@ export function createProgram(deps: ProgramDeps = {}): {
       words.length === 0 &&
       (argv.includes("--version") || argv.includes("-V"))
     ) {
-      writer.out(
-        safeJson(
-          envelope(
-            "version",
-            { origin: "" },
-            {
-              ok: true,
-              data: { version: VERSION },
-            },
-          ),
-        ),
-      );
+      writer.out(versionJson(VERSION));
       return EXIT.ok;
     }
     try {
@@ -949,16 +981,10 @@ export function createProgram(deps: ProgramDeps = {}): {
         // A group without its subcommand (`crisper sites`): commander shows
         // help and reports "(outputHelp)"; name the choices instead.
         // Bare `crisper` (as with `crisper --json` from a script) is the top group.
-        const group =
-          usageCommand === "crisper"
-            ? program
-            : commandTree(program).find(
-                (c) => `crisper ${c.command}` === usageCommand,
-              )?.node;
         const usage = new CliError(
           "INVALID_ARGUMENT",
-          error.code === "commander.help" && group
-            ? `Choose a subcommand: ${subcommands(group)
+          error.code === "commander.help"
+            ? `Choose a subcommand: ${subcommands(usageGroup)
                 .map((c) => c.name())
                 .join(", ")}.`
             : error.message

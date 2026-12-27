@@ -5,6 +5,7 @@ import { safeText, shellArg, table } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
 import { type CommandContext } from "./context.js";
+import { SITE_TYPES } from "./options.js";
 import { canChoose } from "./orgs.js";
 import { humanStatus } from "./setup.js";
 import {
@@ -16,26 +17,7 @@ import {
   resolveSite,
 } from "./target.js";
 
-/** Platforms Crisper accepts (data/platforms.ts on the server; it validates too). */
-export const SITE_TYPES = [
-  "wordpress",
-  "clickfunnels",
-  "kajabi",
-  "gohighlevel",
-  "shopify",
-  "medusa",
-  "magento",
-  "bigCommerce",
-  "prestaShop",
-  "wix",
-  "salla",
-  "webflow",
-  "squarespace",
-  "treez",
-  "blaze",
-  "dutchie",
-  "other",
-] as const;
+export { SITE_TYPES };
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
