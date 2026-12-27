@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -505,6 +505,53 @@ describe("the saved default site on reads", () => {
         "Your saved website belongs to a different organization.",
       );
       await expect(access(output)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("logs export aborts without overwriting --force output if the site moves on page 2", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "crisperio-moved-page2-"));
+    const output = join(dir, "logs.ndjson");
+    try {
+      await writeFile(output, "original\n");
+      let page = 0;
+      h.tools.list_events = () => {
+        page += 1;
+        return page === 1
+          ? {
+              result: {
+                orgId: ORG,
+                websiteId: "w240",
+                events: [{ logId: "org1_row" }],
+                nextCursor: "p2",
+              },
+            }
+          : {
+              result: {
+                orgId: OTHER_ORG,
+                websiteId: "w240",
+                events: [{ logId: "org2_row" }],
+                nextCursor: null,
+              },
+            };
+      };
+      expect(
+        await h.run(
+          "--json",
+          "logs",
+          "export",
+          "--since",
+          "24h",
+          "--output",
+          output,
+          "--force",
+        ),
+      ).toBe(2);
+      expect(h.json().error.message).toBe(
+        "Your saved website belongs to a different organization.",
+      );
+      expect(await readFile(output, "utf8")).toBe("original\n");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
