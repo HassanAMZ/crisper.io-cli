@@ -1,6 +1,7 @@
 import { type Session } from "../auth/session.js";
-import { CliError, EXIT } from "../errors.js";
-import { callTool } from "../mcp/client.js";
+import { CliError, EXIT, sanitize } from "../errors.js";
+import { callTool, callToolNow } from "../mcp/client.js";
+import { waiting } from "../net.js";
 import { safeText, shellArg, table } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
@@ -276,6 +277,231 @@ export async function sitesHealth(
         "",
         `Cached counts${asOf ? ` from ${asOf}` : ""}${c.timezone ? `, site timezone ${safeText(c.timezone)}` : ""}. They are what Crisper received, not what Meta or TikTok accepted.`,
       ].join("\n"),
+  };
+}
+
+export const HEALTH_ALL_CONCURRENCY = 5;
+const MAX_CONSECUTIVE_RATE_LIMITS = 3;
+
+const STOP_HEALTH_ALL = new Set([
+  "AUTH_REQUIRED",
+  "AUTH_EXPIRED",
+  "CAPABILITY_UNAVAILABLE",
+  "INTERRUPTED",
+]);
+
+type HealthRow = {
+  websiteId: string;
+  domain: string;
+  siteType: string;
+} & (
+  | { status: unknown; conversions: unknown; data: unknown }
+  | { error: { code: string; message: string } }
+);
+
+function healthTable(rows: HealthRow[], truncated: boolean, failed: number) {
+  if (!rows.length && !truncated)
+    return "No websites yet. Add one: crisper sites add <domain> --type <platform>";
+  const count = (n: unknown) => (typeof n === "number" ? String(n) : "?");
+  const counts = (period: unknown) => {
+    const { purchases, leads } = record(period);
+    return `${count(purchases)}/${count(leads)}`;
+  };
+  const lines = [
+    table([
+      ["DOMAIN", "STATUS", "TODAY (P/L)", "7D (P/L)"],
+      ...rows.map((row) => {
+        if ("error" in row)
+          return [
+            row.domain,
+            `error: ${safeText(row.error.message)}`,
+            "-",
+            "-",
+          ];
+        const c = record(row.conversions);
+        return [
+          row.domain,
+          safeText(row.status ?? "unknown"),
+          counts(c.today),
+          counts(c.rolling7Days),
+        ];
+      }),
+    ]),
+    "",
+    "Cached counts of purchases/leads received by Crisper in each site's timezone.",
+  ];
+  if (truncated) lines.push("Incomplete list. Some websites may be missing.");
+  if (failed) lines.push(`${failed} of ${rows.length} website checks failed.`);
+  return lines.join("\n");
+}
+
+function sleepUntilOrAbort(
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    sleep(ms, signal).then(done, done);
+  });
+}
+
+export async function sitesHealthAll(
+  ctx: CommandContext,
+  session: Session,
+  flags: TargetFlags,
+) {
+  // A fatal batch error or Ctrl-C cancels the remaining requests and waits.
+  const stop = new AbortController();
+  const signal = AbortSignal.any([ctx.signal, stop.signal]);
+  const batch = { ...ctx, signal };
+  const orgId = await resolveOrg(batch, session, flags.org);
+  const { sites, truncated } = await listSites(batch, session, orgId, {
+    allPages: true,
+  });
+  const results: Array<HealthRow | undefined> = Array.from({
+    length: sites.length,
+  });
+  const retryQueue: number[] = [];
+  let next = 0;
+  let completed = 0;
+  let failed = 0;
+  let firstError: CliError | null = null;
+  let pause: Promise<void> | null = null;
+  let rateLimitEpoch = 0;
+  let completedSinceWait = 0;
+  let consecutiveRateLimits = 0;
+
+  const partialPayload = () => {
+    const finished = results.filter((row): row is HealthRow => row !== undefined);
+    return {
+      orgId,
+      truncated,
+      sites: finished,
+      summary: { total: sites.length, checked: completed - failed, failed },
+    };
+  };
+
+  const attachPartial = (err: CliError) => {
+    if (completed > 0) err.data = partialPayload();
+    return err;
+  };
+
+  const takeNext = () => {
+    if (retryQueue.length) return retryQueue.shift()!;
+    if (next < sites.length) return next++;
+    return undefined;
+  };
+
+  async function worker() {
+    while (!signal.aborted) {
+      if (pause) {
+        await pause;
+        continue;
+      }
+      const index = takeNext();
+      if (index === undefined) return;
+      const { websiteId, domain, siteType } = sites[index]!;
+      const site = { websiteId, domain, siteType };
+      const epoch = rateLimitEpoch;
+      try {
+        const { data } = await callToolNow(
+          session,
+          ctx.config.origin,
+          "get_site_health",
+          { websiteId },
+          ctx.fetcher,
+          { signal },
+        );
+        const { status, conversions } = record(data);
+        results[index] = { ...site, status, conversions, data };
+        completed++;
+        completedSinceWait++;
+      } catch (error) {
+        if (signal.aborted) return;
+        const err = sanitize(error);
+        if (err.code === "RATE_LIMITED") {
+          retryQueue.unshift(index);
+          // Only one pause per rate-limit window; an in-flight 429 from before
+          // a completed wait just retries immediately in the fresh window.
+          if (!pause && epoch === rateLimitEpoch) {
+            rateLimitEpoch++;
+            if (completedSinceWait > 0) {
+              completedSinceWait = 0;
+              consecutiveRateLimits = 1;
+            } else {
+              consecutiveRateLimits++;
+            }
+            if (consecutiveRateLimits > MAX_CONSECUTIVE_RATE_LIMITS) {
+              stop.abort(attachPartial(err));
+              return;
+            }
+            const waitSec = err.retryAfterSeconds ?? 60;
+            ctx.writer.err(
+              `Rate limited. Waiting ${waitSec}s before checking the remaining sites…`,
+            );
+            pause = sleepUntilOrAbort(ctx.sleep, waitSec * 1_000, signal).finally(
+              () => {
+                pause = null;
+              },
+            );
+          }
+          if (pause) await pause;
+          continue;
+        }
+        if (STOP_HEALTH_ALL.has(err.code)) {
+          stop.abort(attachPartial(err));
+          return;
+        }
+        failed++;
+        completed++;
+        completedSinceWait++;
+        firstError ??= err;
+        results[index] = {
+          ...site,
+          error: { code: err.code, message: err.message },
+        };
+      }
+    }
+  }
+  const workers = Math.min(HEALTH_ALL_CONCURRENCY, sites.length);
+  if (workers)
+    await waiting(async () => {
+      await Promise.all(Array.from({ length: workers }, worker));
+      if (ctx.signal.aborted)
+        throw new CliError("INTERRUPTED", "Interrupted.", {
+          exit: EXIT.interrupted,
+        });
+      stop.signal.throwIfAborted();
+    });
+
+  const finished = results.filter((row): row is HealthRow => row !== undefined);
+  const total = sites.length;
+  const payload = {
+    orgId,
+    truncated,
+    sites: finished,
+    summary: { total, checked: total - failed, failed },
+  };
+  const failure = firstError as CliError | null;
+  if (total > 0 && failed === total && failure) {
+    const err = new CliError(failure.code, failure.message, {
+      exit: failure.exit,
+      retryable: failure.retryable,
+      ...(failure.next ? { next: failure.next } : {}),
+    });
+    err.data = payload;
+    throw err;
+  }
+  return {
+    data: payload,
+    context: { orgId },
+    human: () => healthTable(finished, truncated, failed),
   };
 }
 

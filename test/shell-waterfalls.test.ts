@@ -151,6 +151,7 @@ async function fixture(defaultOrgId: string | null = orgId) {
   });
   return {
     ...runner,
+    context,
     get,
     calls,
     targets,
@@ -182,6 +183,54 @@ it("uses one handshake, one site list and one credential read in ten commands", 
   expect(h.closeSpy).not.toHaveBeenCalled();
   await h.close();
   expect(h.closeSpy).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a bulk health reconnect alive when another worker refreshes", async () => {
+  const h = await fixture();
+  h.state.sites = Array.from({ length: 6 }, (_, i) => site(i));
+  let begin!: () => void;
+  let resume!: () => void;
+  const reconnecting = new Promise<void>((resolve) => (begin = resolve));
+  const refreshed = new Promise<void>((resolve) => (resume = resolve));
+  let handshakes = 0;
+  let requests = 0;
+  const shell = createShellRunner({
+    context(mode, signal) {
+      const ctx = h.context(mode, signal);
+      const send = ctx.fetcher;
+      ctx.fetcher = async (url, init) => {
+        const auth = new Headers(init?.headers).get("authorization");
+        if (auth === "Bearer next") resume();
+        if (auth === "Bearer access") {
+          const rpc = JSON.parse(String(init?.body));
+          if (rpc.method === "initialize" && ++handshakes === 2) {
+            begin();
+            await refreshed;
+          }
+          if (rpc.params?.name === "get_site_health") {
+            // Drop the connection after another worker has started its call.
+            const n = ++requests;
+            if (n === 1) {
+              await reconnecting;
+              return new Response(null, { status: 401 });
+            }
+            if (n === 2) return new Response(null, { status: 500 });
+          }
+        }
+        return send(url, init);
+      };
+      return ctx;
+    },
+  });
+  onTestFinished(() => shell.close());
+  expect(await shell.run(["sites", "health", "--all", "--json"])).toBe(0);
+  expect(JSON.parse(h.output.at(-1)!).data.summary).toEqual({
+    total: 6,
+    checked: 5,
+    failed: 1,
+  });
+  expect(h.count("refresh")).toBe(1);
+  expect(await shell.run(status)).toBe(0);
 });
 
 it.each([

@@ -242,8 +242,18 @@ type Opening = {
   controller: AbortController;
   promise: Promise<Connection>;
   waiters: number;
+  retired?: boolean;
 };
 const connections = new Map<string, Opening | Connection>();
+
+// A worker may still be reconnecting with the previous token. Let it finish
+// and handle its own 401 without cancelling the rest of the batch.
+export function retireConnection(origin: string, token: string) {
+  const key = `${origin} ${token}`;
+  const entry = connections.get(key);
+  if (entry && "controller" in entry) entry.retired = true;
+  else connections.delete(key);
+}
 
 export async function closeConnections() {
   for (const entry of connections.values())
@@ -337,7 +347,10 @@ async function getConnection(
       ? Promise.race([opening.promise, aborted])
       : opening.promise);
     opening.controller.signal.throwIfAborted();
-    if (connections.get(key) === opening) connections.set(key, connection);
+    if (connections.get(key) === opening) {
+      if (opening.retired) connections.delete(key);
+      else connections.set(key, connection);
+    }
     return connection;
   } finally {
     if (interrupt) signal?.removeEventListener("abort", interrupt);
@@ -430,7 +443,8 @@ export function callTool(
   return waiting(() => callToolNow(...args));
 }
 
-async function callToolNow(
+/** A batch can wrap all its requests in a single progress indicator. */
+export async function callToolNow(
   session: Session,
   origin: string,
   name: string,
@@ -447,23 +461,18 @@ async function callToolNow(
 ): Promise<ToolResult> {
   const options = { ...request, fetcher };
   const { signal } = options;
+  let token: string | undefined;
   try {
-    return await once(
-      origin,
-      await session.accessToken({ signal }),
-      name,
-      args,
-      options,
-      write,
-    );
+    token = await session.accessToken({ signal });
+    return await once(origin, token, name, args, options, write);
   } catch (error) {
-    if (!isUnauthorized(error))
+    if (!token || signal?.aborted || !isUnauthorized(error))
       throw mapTransport(signal?.aborted ? abortError() : error, write);
   }
   try {
     return await once(
       origin,
-      await session.accessToken({ forceRefresh: true, signal }),
+      await session.accessToken({ forceRefresh: true, rejectedToken: token, signal }),
       name,
       args,
       options,
