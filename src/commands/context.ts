@@ -4,7 +4,7 @@ import { type Session, loadSession } from "../auth/session.js";
 import { ConfigStore, KeyringStore, type SecretStore } from "../auth/store.js";
 import { type CliConfig, resolveConfig } from "../config.js";
 import { runnerAware } from "../invocation.js";
-import { closeConnections } from "../mcp/client.js";
+import { closeConnections, retireConnection } from "../mcp/client.js";
 import {
   quiet,
   retryingFetch,
@@ -113,9 +113,9 @@ export async function sessionOf(ctx: CommandContext): Promise<Session> {
     ...session,
     async accessToken(options) {
       const token = await session.accessToken(options);
-      const changed = previous !== undefined && previous !== token;
+      if (previous !== undefined && previous !== token)
+        retireConnection(config.origin, previous);
       previous = token;
-      if (changed) await closeConnections();
       return token;
     },
   };

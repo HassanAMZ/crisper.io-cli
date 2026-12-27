@@ -242,8 +242,18 @@ type Opening = {
   controller: AbortController;
   promise: Promise<Connection>;
   waiters: number;
+  retired?: boolean;
 };
 const connections = new Map<string, Opening | Connection>();
+
+// A worker may still be reconnecting with the previous token. Let it finish
+// and handle its own 401 without cancelling the rest of the batch.
+export function retireConnection(origin: string, token: string) {
+  const key = `${origin} ${token}`;
+  const entry = connections.get(key);
+  if (entry && "controller" in entry) entry.retired = true;
+  else connections.delete(key);
+}
 
 export async function closeConnections() {
   for (const entry of connections.values())
@@ -337,7 +347,10 @@ async function getConnection(
       ? Promise.race([opening.promise, aborted])
       : opening.promise);
     opening.controller.signal.throwIfAborted();
-    if (connections.get(key) === opening) connections.set(key, connection);
+    if (connections.get(key) === opening) {
+      if (opening.retired) connections.delete(key);
+      else connections.set(key, connection);
+    }
     return connection;
   } finally {
     if (interrupt) signal?.removeEventListener("abort", interrupt);
