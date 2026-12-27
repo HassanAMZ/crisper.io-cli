@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { SERVICE_NAME } from "../config.js";
 import { CliError, EXIT } from "../errors.js";
@@ -149,6 +150,24 @@ export function configDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), SERVICE_NAME);
 }
 
+// Windows can briefly deny reads or replacement while another handle is open.
+// Keep the original error if sharing never clears. An empty config means logout.
+async function retrySharingError<T>(operation: () => Promise<T>): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await operation();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        retry >= 5 ||
+        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")
+      )
+        throw error;
+      await sleep(10 * (retry + 1));
+    }
+  }
+}
+
 export class ConfigStore {
   readonly file: string;
   constructor(file = join(configDir(), "config.json")) {
@@ -161,30 +180,22 @@ export class ConfigStore {
   }
 
   async read(): Promise<ConfigFile> {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        const parsed: unknown = JSON.parse(await readFile(this.file, "utf8"));
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          (parsed as ConfigFile).version === 1 &&
-          typeof (parsed as ConfigFile).profiles === "object"
-        )
-          return parsed as ConfigFile;
-        break;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        // Brief sharing errors on Windows while another process renames config.json.
-        if (
-          attempt < 3 &&
-          (code === "EPERM" || code === "EACCES" || code === "EBUSY")
-        ) {
-          await new Promise((r) => setTimeout(r, 10 * (attempt + 1)));
-          continue;
-        }
-        // Missing or unreadable: start fresh. Secrets are keyed separately.
-        break;
-      }
+    try {
+      const data = await retrySharingError(() => readFile(this.file, "utf8"));
+      const parsed: Partial<ConfigFile> | null = JSON.parse(data);
+      if (
+        parsed?.version === 1 &&
+        parsed.profiles &&
+        typeof parsed.profiles === "object" &&
+        !Array.isArray(parsed.profiles)
+      )
+        return parsed as ConfigFile;
+    } catch (error) {
+      if (
+        !(error instanceof SyntaxError) &&
+        (error as NodeJS.ErrnoException).code !== "ENOENT"
+      )
+        throw error;
     }
     return { version: 1, profiles: {} };
   }
@@ -212,7 +223,7 @@ export class ConfigStore {
         await this.ensureDirectory();
         await write();
       }
-      await rename(tmp, this.file);
+      await retrySharingError(() => rename(tmp, this.file));
     } catch (error) {
       await rm(tmp, { force: true }).catch(() => {});
       throw error;

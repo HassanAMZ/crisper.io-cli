@@ -58,6 +58,8 @@ async function reclaim(
   generation: string,
   id: string,
   forceStale: boolean,
+  sleep: typeof abortableSleep,
+  now: () => number,
   signal?: AbortSignal,
 ): Promise<boolean> {
   return withLock(
@@ -79,6 +81,8 @@ async function reclaim(
         throw error;
       }
     },
+    sleep,
+    now,
     { signal },
   );
 }
@@ -134,14 +138,9 @@ export async function withLock<T>(
       if (result.done) return result.value;
     }
     let transient = false;
+    let handle;
     try {
-      const handle = await open(lockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(holder);
-      } finally {
-        await handle.close();
-      }
-      break;
+      handle = await open(lockPath, "wx", 0o600);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
@@ -150,6 +149,17 @@ export async function withLock<T>(
       }
       if (code && TRANSIENT_FS.has(code)) transient = true;
       else if (code !== "EEXIST") throw error;
+    }
+    if (handle) {
+      try {
+        await handle.writeFile(holder);
+      } catch (error) {
+        await handle.close().catch(() => {});
+        await rm(lockPath, { force: true }).catch(() => {});
+        throw error;
+      }
+      await handle.close();
+      break;
     }
     if (!transient) {
       const info = await stat(lockPath).catch(
@@ -185,6 +195,8 @@ export async function withLock<T>(
             generation,
             id,
             age > HARD_STALE_MS,
+            sleep,
+            now,
             signal,
           ))
         )

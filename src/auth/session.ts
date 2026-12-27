@@ -323,6 +323,7 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
   // hot path, and re-reads config.json whenever an atomic rename replaces it.
   const verifyCached = async (): Promise<boolean> => {
     const tag = await configTag();
+    if (signedOut) throw authRequired();
     if (tag !== null && tag === cachedConfigTag) return true;
     const latest = await configs.read();
     const current = latest.profiles[config.origin];
@@ -373,7 +374,8 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
         const fresh = await secrets.get(n.access);
         if (fresh && fresh !== rejected) {
           Object.assign(profile, current);
-          cachedConfigTag = await configTag();
+          // A follower can read outside the lock while another process logs out.
+          if (!(await verifyCached())) return null;
           return fresh;
         }
       }
@@ -449,12 +451,13 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
           if (cachedToken) return cachedToken;
         }
         const stored = await readAccess();
+        // Never pair a delayed Keychain result with the tag of a later logout.
+        const current = stored && (await verifyCached());
         signal?.throwIfAborted();
         if (signedOut) throw authRequired();
         if (refreshing) return raceSignal(refreshing, signal);
-        if (stored) {
+        if (stored && current) {
           cachedToken = stored;
-          cachedConfigTag = await configTag();
           return stored;
         }
       }

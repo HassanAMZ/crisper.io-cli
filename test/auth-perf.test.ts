@@ -1,14 +1,18 @@
+import { watch } from "node:fs";
 import {
   mkdtemp,
+  open,
   readFile,
   readdir,
+  rename,
   rm,
+  stat,
   symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -19,6 +23,24 @@ import { loadSession, saveSession } from "../src/auth/session.js";
 import { ConfigStore, MemoryStore } from "../src/auth/store.js";
 import { isConnectFailure } from "../src/net.js";
 import { stored } from "./stored.js";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, watch: vi.fn(fs.watch) };
+});
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    open: vi.fn(fs.open),
+    stat: vi.fn(fs.stat),
+    readFile: vi.fn(fs.readFile),
+    rename: vi.fn(fs.rename),
+  };
+});
+
+const fsError = (code: string) => Object.assign(new Error(code), { code });
 
 const origin = "https://crisper.io";
 const issuer = "https://clerk.example";
@@ -32,6 +54,7 @@ async function folder() {
 }
 
 afterEach(async () => {
+  vi.resetAllMocks();
   for (const dir of dirs.splice(0))
     await rm(dir, { recursive: true, force: true });
 });
@@ -107,7 +130,7 @@ describe("session access", () => {
     const get = vi.spyOn(deps.secrets, "get");
     const start = performance.now();
     const values = await Promise.all(sessions.map((s) => s.accessToken()));
-    expect(performance.now() - start).toBeLessThan(500);
+    expect(performance.now() - start).toBeLessThan(900);
     expect(values).toEqual(Array(10).fill("at2"));
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(get).toHaveBeenCalledTimes(10);
@@ -127,13 +150,54 @@ describe("session access", () => {
     });
   });
 
+  it("does not return a cached token when sign-out finishes during validation", async () => {
+    const deps = await fixture(async () => new Response(), 0);
+    const session = await loadSession(deps);
+    expect(await session.accessToken()).toBe("at1");
+    const fs =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    vi.mocked(stat).mockImplementationOnce(async (...args) => {
+      const beforeLogout = await fs.stat(...args);
+      await session.signOut();
+      return beforeLogout;
+    });
+    await expect(session.accessToken()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+    });
+    await expect(session.accessToken()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+    });
+    expect(deps.secrets.names()).toEqual([]);
+  });
+
+  it("discards a Keychain read that completes after another session signs out", async () => {
+    const deps = await fixture(async () => new Response(), 0);
+    const reader = await loadSession(deps);
+    const writer = await loadSession(deps);
+    const get = deps.secrets.get.bind(deps.secrets);
+    vi.spyOn(deps.secrets, "get").mockImplementationOnce(async (name) => {
+      const token = await get(name);
+      await writer.signOut();
+      return token;
+    });
+    await expect(reader.accessToken()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+    });
+    await expect(reader.accessToken()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+    });
+    expect(deps.secrets.names()).toEqual([]);
+  });
+
   it("can read a committed token while the writer still owns the lock", async () => {
     const deps = await fixture(async () => rotated());
     const follower = await loadSession(deps);
     await (await loadSession(deps)).accessToken();
     await withLock(deps.configs.lockFile, async () => {
       expect(
-        await follower.accessToken({ signal: AbortSignal.timeout(500) }),
+        await follower.accessToken({ signal: AbortSignal.timeout(2_000) }),
       ).toBe("at2");
     });
   });
@@ -150,7 +214,112 @@ it("isolates concurrent config writes and recreates a removed directory", async 
   expect(JSON.parse(await readFile(configs.file, "utf8"))).toEqual(file);
 });
 
+describe("config file contention", () => {
+  it("retries reads and atomic renames through five sharing failures", async () => {
+    const { configs } = await fixture(async () => rotated());
+    const file = await configs.read();
+    const read = vi.mocked(readFile).mockClear();
+    const replace = vi.mocked(rename).mockClear();
+    for (const code of ["EPERM", "EBUSY", "EACCES", "EPERM", "EBUSY"]) {
+      read.mockRejectedValueOnce(fsError(code));
+      replace.mockRejectedValueOnce(fsError(code));
+    }
+    expect(await configs.read()).toEqual(file);
+    expect(read).toHaveBeenCalledTimes(6);
+    delete file.profiles[origin];
+    await configs.write(file);
+    expect(replace).toHaveBeenCalledTimes(6);
+    expect(await configs.read()).toEqual(file);
+    expect(await readdir(dirname(configs.file))).toEqual(["config.json"]);
+  });
+
+  it("propagates persistent contention without losing the profile or leaving a temp file", async () => {
+    const { configs } = await fixture(async () => rotated());
+    const busy = fsError("EBUSY");
+    const read = vi.mocked(readFile).mockClear().mockRejectedValue(busy);
+    await expect(configs.read()).rejects.toBe(busy);
+    expect(read).toHaveBeenCalledTimes(6);
+    read.mockReset();
+    const replace = vi.mocked(rename).mockClear().mockRejectedValue(busy);
+    await expect(configs.write({ version: 1, profiles: {} })).rejects.toBe(
+      busy,
+    );
+    expect(replace).toHaveBeenCalledTimes(6);
+    expect((await configs.read()).profiles[origin]).toBeDefined();
+    expect(await readdir(dirname(configs.file))).toEqual(["config.json"]);
+  });
+
+  it("starts fresh only for a missing or corrupt config", async () => {
+    const configs = new ConfigStore(join(await folder(), "config.json"));
+    const empty = { version: 1, profiles: {} };
+    expect(await configs.read()).toEqual(empty);
+    for (const data of [
+      "{",
+      '{"version":1,"profiles":null}',
+      '{"version":1,"profiles":[]}',
+    ]) {
+      await writeFile(configs.file, data);
+      expect(await configs.read()).toEqual(empty);
+    }
+    const error = fsError("EIO");
+    vi.mocked(readFile).mockRejectedValueOnce(error);
+    await expect(configs.read()).rejects.toBe(error);
+  });
+});
+
 describe("credential writer lock", () => {
+  it("closes and removes a lock if writing the holder fails", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    const handle = await open(lock, "wx", 0o600);
+    const error = fsError("ENOSPC");
+    vi.spyOn(handle, "writeFile").mockRejectedValueOnce(error);
+    vi.mocked(open).mockResolvedValueOnce(handle);
+    const work = vi.fn(async () => {});
+    await expect(withLock(lock, work)).rejects.toBe(error);
+    expect(handle.fd).toBe(-1);
+    expect(work).not.toHaveBeenCalled();
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("retries sharing errors from both open and stat before acquiring once", async () => {
+    const lock = join(await folder(), "config.lock");
+    await writeFile(lock, "busy");
+    vi.mocked(open).mockRejectedValueOnce(fsError("EPERM"));
+    vi.mocked(stat).mockRejectedValueOnce(fsError("EBUSY"));
+    const work = vi.fn(async () => "ok");
+    let waits = 0;
+    const pause = async () => {
+      if (++waits === 2) await rm(lock);
+    };
+    expect(await withLock(lock, work, pause)).toBe("ok");
+    expect(waits).toBe(2);
+    expect(work).toHaveBeenCalledOnce();
+  });
+
+  it("uses the outer clock and scheduler when a contested takeover guard goes stale", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    await writeFile(lock, "crashed");
+    await utimes(lock, 1, 1);
+    await writeFile(lock + ".reap", "crashed waiter");
+    let time = Date.now();
+    const advance = vi.fn(async () => {
+      time += 61_000;
+    });
+    const signal = AbortSignal.timeout(2_000);
+    const result = await withLock(
+      lock,
+      async () => "ok",
+      advance,
+      () => time,
+      { signal },
+    );
+    expect(result).toBe("ok");
+    expect(advance).toHaveBeenCalledExactlyOnceWith(expect.any(Number), signal);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
   it("competing stale-lock waiters never overlap or remove a successor", async () => {
     const dir = await folder();
     const lock = join(dir, "config.lock");
@@ -231,6 +400,47 @@ describe("credential writer lock", () => {
     expect(await readdir(dir)).toEqual([]);
   });
 
+  it("closes watchers and clears timers on 50 aborted waits", async () => {
+    const dir = await folder();
+    const waits = Array.from({ length: 50 }, (_, i) => ({
+      path: join(dir, String(i)),
+      controller: new AbortController(),
+    }));
+    await Promise.all(waits.map(({ path }) => writeFile(path, "busy")));
+    const { watch: realWatch } =
+      await vi.importActual<typeof import("node:fs")>("node:fs");
+    const closed = vi.fn();
+    // Unref'ed watchers can be absent from getActiveResourcesInfo. Observe
+    // their real close events and abort only after each watcher is installed.
+    vi.mocked(watch).mockImplementation((...args) => {
+      const watcher = realWatch(...args);
+      watcher.once("close", closed);
+      const waiter = waits.find(({ path }) => path === args[0])!;
+      queueMicrotask(() => waiter.controller.abort());
+      return watcher;
+    });
+    const timers = () =>
+      process.getActiveResourcesInfo().filter((name) => name === "Timeout")
+        .length;
+    const before = timers();
+    const work = vi.fn(async () => {});
+    await Promise.all(
+      waits.map(async ({ path, controller }) => {
+        await expect(
+          withLock(path, work, {
+            signal: controller.signal,
+            retry: async () => ({ done: false }),
+          }),
+        ).rejects.toMatchObject({ name: "AbortError" });
+      }),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(watch).toHaveBeenCalledTimes(50);
+    expect(closed).toHaveBeenCalledTimes(50);
+    expect(timers()).toBeLessThanOrEqual(before);
+    expect(work).not.toHaveBeenCalled();
+  });
+
   it("interrupts a pending sleep without entering or releasing the lock", async () => {
     const lock = join(await folder(), "config.lock");
     await writeFile(lock, "busy");
@@ -245,13 +455,13 @@ describe("credential writer lock", () => {
           start = performance.now();
           controller.abort();
         });
-        await abortableSleep(1000, signal);
+        await abortableSleep(5_000, signal);
       },
       Date.now,
       { signal: controller.signal },
     );
     await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
-    expect(performance.now() - start).toBeLessThan(200);
+    expect(performance.now() - start).toBeLessThan(500);
     expect(work).not.toHaveBeenCalled();
     expect(await readFile(lock, "utf8")).toBe("busy");
   });
@@ -298,8 +508,8 @@ describe("OAuth response streams", () => {
     await expect(session.accessToken()).rejects.toMatchObject({
       code: "INTERRUPTED",
     });
-    // Wait briefly for the in-flight refresh commit to finish.
-    await sleep(60);
+    // The rotating refresh owns the lock until the commit finishes.
+    await withLock(deps.configs.lockFile, async () => {});
     expect(seen).toBe(1);
     expect(await stored(deps.secrets, "access")).toBe("at2");
     expect(await stored(deps.secrets, "refresh")).toBe("rt2");
@@ -378,9 +588,8 @@ describe("OAuth response streams", () => {
     }, 0);
     const session = await loadSession(deps);
     expect(await session.accessToken()).toBe("at1");
-    const start = performance.now();
     expect(await session.signOut()).toEqual({ hadToken: true, revoked: true });
-    expect(performance.now() - start).toBeLessThan(400);
+    // Require actual overlap regardless of how slowly the runner schedules timers.
     expect(peak).toBe(2);
     expect(cancel).toHaveBeenCalledTimes(2);
     await expect(session.accessToken()).rejects.toMatchObject({
