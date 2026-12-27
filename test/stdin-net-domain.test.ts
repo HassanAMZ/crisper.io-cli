@@ -1,5 +1,11 @@
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -169,6 +175,101 @@ describe("terminal.stdin", () => {
     controller.abort();
     await expect(read).rejects.toMatchObject(interrupted);
   });
+
+  it("exits immediately on oversized input or SIGINT even while the pipe writer stays open", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "crisperio-stdin-test-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const tsc = require.resolve("typescript/bin/tsc");
+      execFileSync(process.execPath, [
+        tsc,
+        "-p",
+        "tsconfig.build.json",
+        "--outDir",
+        dir,
+      ]);
+      await writeFile(join(dir, "package.json"), '{"type":"module"}\n');
+      const promptUrl = pathToFileURL(join(dir, "prompt.js")).href;
+      const runChild = (script: string) =>
+        spawn(process.execPath, ["--input-type=module", "-e", script], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+
+      // Oversized input with writer held open: child must exit without EOF.
+      const overflowChild = runChild(`
+        import { terminal } from ${JSON.stringify(promptUrl)};
+        try {
+          await terminal.stdin();
+        } catch (err) {
+          process.stdout.write(String(err?.code ?? ""));
+          process.exitCode = err?.exit ?? 1;
+        }
+      `);
+      let overflowOut = "";
+      overflowChild.stdout.on("data", (d) => {
+        overflowOut += d.toString();
+      });
+      overflowChild.stdin.on("error", () => {});
+      const overflowDone = new Promise<number | null>((resolve) =>
+        overflowChild.once("exit", (code) => resolve(code)),
+      );
+      overflowChild.stdin.write(Buffer.alloc(MAX_STDIN_BYTES + 1, "x"));
+      // Deliberately keep overflowChild.stdin open (no .end()).
+      const overflowCode = await Promise.race([
+        overflowDone,
+        new Promise<"timeout">((resolve) =>
+          setTimeout(() => resolve("timeout"), 3_000),
+        ),
+      ]);
+      overflowChild.kill("SIGKILL");
+      overflowChild.stdin.destroy();
+      expect(overflowCode).toBe(2);
+      expect(overflowOut).toBe("INVALID_ARGUMENT");
+
+      // SIGINT with writer held open: child must exit 130 without EOF.
+      const sigintChild = runChild(`
+        import { terminal } from ${JSON.stringify(promptUrl)};
+        const ac = new AbortController();
+        process.once("SIGINT", () => ac.abort());
+        process.stdout.write("READY\\n");
+        try {
+          await terminal.stdin(ac.signal);
+        } catch (err) {
+          process.stdout.write(String(err?.code ?? ""));
+          process.exitCode = err?.exit ?? 1;
+        }
+      `);
+      let sigintOut = "";
+      let ready!: () => void;
+      const isReady = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      sigintChild.stdout.on("data", (d) => {
+        sigintOut += d.toString();
+        if (sigintOut.includes("READY")) ready();
+      });
+      sigintChild.stdin.on("error", () => {});
+      const sigintDone = new Promise<number | null>((resolve) =>
+        sigintChild.once("exit", (code) => resolve(code)),
+      );
+      await isReady;
+      sigintChild.stdin.write('{"partial":');
+      sigintChild.kill("SIGINT");
+      // Deliberately keep sigintChild.stdin open (no .end()).
+      const sigintCode = await Promise.race([
+        sigintDone,
+        new Promise<"timeout">((resolve) =>
+          setTimeout(() => resolve("timeout"), 3_000),
+        ),
+      ]);
+      sigintChild.kill("SIGKILL");
+      sigintChild.stdin.destroy();
+      expect(sigintCode).toBe(130);
+      expect(sigintOut).toContain("INTERRUPTED");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
 
 describe("retryingFetch delays", () => {

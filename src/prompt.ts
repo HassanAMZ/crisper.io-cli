@@ -75,11 +75,14 @@ export function readStdin(
       signal?.removeEventListener("abort", onAbort);
       stream.pause();
     };
-    const fail = (error: Error) => {
+    const fail = (error: Error, destroy = false) => {
       release();
+      // Destroy the underlying pipe on cancel or overflow so its handle can't
+      // keep Node alive while an upstream writer leaves the pipe open.
+      if (destroy) stream.destroy();
       reject(error);
     };
-    const onAbort = () => fail(cancelled());
+    const onAbort = () => fail(cancelled(), true);
     const onData = (chunk: Buffer | string) => {
       const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       size += bytes.length;
@@ -88,6 +91,7 @@ export function readStdin(
           new CliError("INVALID_ARGUMENT", "Piped input is too large.", {
             exit: EXIT.usage,
           }),
+          true,
         );
       chunks.push(bytes);
     };
