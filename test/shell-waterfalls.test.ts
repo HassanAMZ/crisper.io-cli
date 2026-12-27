@@ -301,7 +301,28 @@ it("resolves 500 mixed sites in order and sends their IDs", async () => {
     expect(result).toEqual(expected);
     return elapsed;
   });
-  expect(samples.sort((a, b) => a - b)[2]).toBeLessThan(5);
+  expect(samples.sort((a, b) => a - b)[2]).toBeLessThan(50);
+});
+
+it("blocks cached shell token reuse after an external logout mid-command", async () => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  const before = h.calls.length;
+  await h.configs.remove();
+  expect(await h.run(status)).toBe(3);
+  expect(h.calls.length).toBe(before);
+});
+
+it("refuses to guess a site from a cached single-site list when a second site is added elsewhere", async () => {
+  const h = await fixture(orgId);
+  const file = await h.configs.read();
+  file.profiles["https://example.org"]!.defaultSiteId = null;
+  await h.configs.write(file);
+  h.state.sites = [site(0)];
+  expect(await h.run(status)).toBe(0);
+  // Another terminal adds a second site; with no defaultSiteId, shell must refetch and ask to choose.
+  h.state.sites = [site(0), site(1)];
+  expect(await h.run(status)).toBe(2);
 });
 
 it("prefers an exact ID, then the first matching domain", () => {

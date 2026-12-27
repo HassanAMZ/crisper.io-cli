@@ -3,6 +3,7 @@ import { abortableSleep } from "../auth/device.js";
 import { type Session, loadSession, needsRefresh } from "../auth/session.js";
 import { ConfigStore, KeyringStore, type SecretStore } from "../auth/store.js";
 import { type CliConfig, resolveConfig } from "../config.js";
+import { authRequired } from "../errors.js";
 import { runnerAware } from "../invocation.js";
 import { closeConnections } from "../mcp/client.js";
 import {
@@ -104,6 +105,22 @@ export async function sessionOf(ctx: CommandContext): Promise<Session> {
   shell.session = {
     ...session,
     async accessToken(options) {
+      if (token) {
+        // Re-check config before reusing an in-memory token so an external
+        // logout or account switch stops mid-command writes and long loops.
+        const current = (await configs.read()).profiles[config.origin];
+        if (
+          !current ||
+          current.clientId !== session.profile.clientId ||
+          current.slot !== session.profile.slot
+        ) {
+          token = undefined;
+          delete shell.session;
+          shell.sites.clear();
+          await closeConnections();
+          throw authRequired();
+        }
+      }
       if (
         token &&
         (options?.forceRefresh || needsRefresh(session.profile, now()))

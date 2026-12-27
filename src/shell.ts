@@ -163,8 +163,7 @@ export function createShellRunner(
     shell: cache,
   });
   return {
-    where: () =>
-      cache.session ? locationOf(cache.session.profile) : where(stores.configs),
+    where: () => where(stores.configs),
     run(argv: string[], signal = new AbortController().signal) {
       return createProgram({
         ...deps,
@@ -200,7 +199,7 @@ async function promptLoop(runner: ReturnType<typeof createShellRunner>) {
       "Start typing to see matching commands, or press Enter for a menu · exit to leave",
     ),
   );
-  let at = await runner.where();
+  let at: string | undefined = await runner.where();
   if (at === "not signed in") err("You're not signed in yet. Type: login");
   const history: string[] = [];
   const program = createProgram().program;
@@ -209,8 +208,12 @@ async function promptLoop(runner: ReturnType<typeof createShellRunner>) {
   let prefill = "";
   for (;;) {
     err("");
+    // Reuse the startup read for the first prompt; re-read on every later prompt
+    // so external target or sign-in changes stay in sync.
+    const promptAt = at ?? (await runner.where());
+    at = undefined;
     const line = await readLine(
-      `crisper${at ? ` (${at})` : ""} › `,
+      `crisper${promptAt ? ` (${promptAt})` : ""} › `,
       suggestions,
       history,
       prefill,
@@ -281,7 +284,6 @@ async function promptLoop(runner: ReturnType<typeof createShellRunner>) {
       process.off("SIGHUP", onHup);
     }
     if (terminate !== null) return terminate;
-    at = await runner.where();
   }
   return 0;
 }
