@@ -21,9 +21,12 @@ export function viaRunner(
 export function commandsFor(runner: boolean): (text: string) => string {
   if (!runner) return (text) => text;
   return (text) => {
+    // Rule out the short suffix first: scanning for "crisper " alone is
+    // expensive on large JSON arrays with many occurrences of "c".
+    if (!text.includes("r ") || !text.includes("crisper ")) return text;
     // An approval envelope must preserve the exact argv, including labels that
     // happen to contain "crisper". Agents can replace the executable prefix.
-    if (text.startsWith("{")) {
+    if (text.startsWith("{") && text.includes('"confirmCommand"')) {
       try {
         if (typeof JSON.parse(text)?.data?.confirmCommand === "string")
           return text;

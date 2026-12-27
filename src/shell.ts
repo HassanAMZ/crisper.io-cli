@@ -206,10 +206,22 @@ export async function shell(): Promise<number> {
     if (step?.kind === "run") argv = step.argv;
     if (argv.length === 0) continue;
 
-    // Ctrl-C while a command runs stops that command, not the session.
+    // Ctrl-C while a command runs stops that command, not the session;
+    // SIGTERM and SIGHUP abort the command cleanly so temp files are removed, then leave.
     const abort = new AbortController();
     const stop = () => abort.abort();
+    let terminate: number | null = null;
+    const onTerm = () => {
+      terminate = 143;
+      abort.abort();
+    };
+    const onHup = () => {
+      terminate = 129;
+      abort.abort();
+    };
     process.on("SIGINT", stop);
+    process.once("SIGTERM", onTerm);
+    process.once("SIGHUP", onHup);
     const started = Date.now();
     try {
       const code = await createProgram({ signal: abort.signal }).run(argv);
@@ -220,7 +232,10 @@ export async function shell(): Promise<number> {
       );
     } finally {
       process.off("SIGINT", stop);
+      process.off("SIGTERM", onTerm);
+      process.off("SIGHUP", onHup);
     }
+    if (terminate !== null) return terminate;
   }
   return 0;
 }

@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2920,8 +2921,11 @@ describe("0.0.8: logs list, export and stats", () => {
   });
 
   it("logs export keeps going through many rate limits, one at a time", async () => {
+    const controller = new AbortController();
+    const listeners: number[] = [];
     let calls = 0;
     h.tools.list_events = (args) => {
+      listeners.push(getEventListeners(controller.signal, "abort").length);
       calls += 1;
       // Every other call is rate limited: more than five in all.
       if (calls % 2 === 1)
@@ -2946,7 +2950,8 @@ describe("0.0.8: logs list, export and stats", () => {
       "out.ndjson",
     );
     expect(
-      await h.run(
+      await h.runWith(
+        controller,
         "--json",
         "logs",
         "export",
@@ -2959,6 +2964,8 @@ describe("0.0.8: logs list, export and stats", () => {
       ),
     ).toBe(0);
     expect(h.json().data).toMatchObject({ rows: 7, complete: true });
+    // Completed pages and retries must not accumulate SDK abort listeners.
+    expect(new Set(listeners).size).toBe(1);
   });
 
   it("logs export keeps a file that appeared while it ran, unless --force", async () => {
@@ -3089,6 +3096,8 @@ describe("0.0.8: logs list, export and stats", () => {
       ),
     ).toBe(1);
     expect(h.json().error.message).toContain("same page again");
+    expect(h.json().data.nextCursor).toBe("stuck");
+    expect(h.json().error.next).toContain("--cursor stuck");
     expect(h.calls.filter((c) => c.name === "list_events")).toHaveLength(2);
     expect((await readFile(file, "utf8")).trim().split("\n")).toHaveLength(1);
   });

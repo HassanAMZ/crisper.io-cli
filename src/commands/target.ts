@@ -153,7 +153,8 @@ export function chooseSite(
   current: string | null = null,
 ): Promise<string | null> {
   const domains = sites.map((s) => safeText(s.domain));
-  const width = Math.max(...domains.map((d) => d.length));
+  let width = 0;
+  for (const domain of domains) width = Math.max(width, domain.length);
   return ctx.prompter.choose(
     "Which website should later commands use?",
     sites.map((s, i) => ({

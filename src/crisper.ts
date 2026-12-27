@@ -22,15 +22,28 @@ if (
   process.exitCode = await shell();
 } else {
   const { EXIT } = await import("./errors.js");
+  const SIGNALS = [
+    ["SIGINT", EXIT.interrupted],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const;
   const abort = new AbortController();
-  process.once("SIGINT", () => {
-    abort.abort();
-    process.exitCode = EXIT.interrupted;
+  const handlers = SIGNALS.map(([sig, exit]) => {
+    const onSignal = () => {
+      abort.abort();
+      process.exitCode = exit;
+    };
+    process.once(sig, onSignal);
+    return [sig, onSignal] as const;
   });
 
-  const { createProgram } = await import("./cli.js");
-  const { run } = createProgram({ signal: abort.signal });
-  const code = await run(argv);
-  if (process.exitCode === undefined || process.exitCode === EXIT.ok)
-    process.exitCode = code;
+  try {
+    const { createProgram } = await import("./cli.js");
+    const { run } = createProgram({ signal: abort.signal });
+    const code = await run(argv);
+    if (process.exitCode === undefined || process.exitCode === EXIT.ok)
+      process.exitCode = code;
+  } finally {
+    for (const [sig, onSignal] of handlers) process.off(sig, onSignal);
+  }
 }
