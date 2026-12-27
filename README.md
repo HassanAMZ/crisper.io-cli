@@ -26,6 +26,8 @@ npx crisperio --json orgs list   # one JSON object on stdout, progress on stderr
 
 ## For AI agents
 
+Version 0.0.16 adds `crisper sites health --all` to check every site in an organization. Use `crisper logs resend --logs <ids> --integration <id> --preview` to review up to 10 undelivered events together before approving a re-send. Log exports now stream to disk.
+
 Version 0.0.15 answers questions without a site. `crisper events guide "contact form submitted"` names the `<name>_crisper` event to push for an action (`generate_lead_crisper` for a Lead) and prints its `window.dataLayer.push` code; `--full` adds the rules a coding agent follows. `crisper docs search <words>` searches Crisper's guides and `crisper docs read <url>` prints one in full.
 
 Version 0.0.14 keeps each config folder's sign-in separate: two `CRISPER_CONFIG_DIR` or `XDG_CONFIG_HOME` folders on one computer no longer share one, so an agent run as one person can't act as another. A sign-in saved by 0.0.13 or earlier was shared, so after upgrading it is revoked and `crisper login` is needed once. `crisper logout` now reports `hadToken: false` and `revoked: false` when no token was left to revoke.
