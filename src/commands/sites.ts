@@ -12,6 +12,7 @@ import { humanStatus } from "./setup.js";
 import {
   type Site,
   type TargetFlags,
+  assertFastDefaultOrg,
   chooseSite,
   listSites,
   normalizeDomain,
@@ -173,9 +174,10 @@ export async function sitesStatus(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags, {
+  const resolved = await resolveSite(ctx, session, flags, {
     fastDefault: true,
   });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -184,6 +186,7 @@ export async function sitesStatus(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const s = record(d.setup);
   const setup: Setup = {
@@ -240,9 +243,10 @@ export async function sitesHealth(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { site } = await resolveSite(ctx, session, flags, {
+  const resolved = await resolveSite(ctx, session, flags, {
     fastDefault: true,
   });
+  const { site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -251,6 +255,7 @@ export async function sitesHealth(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const c = record(d.conversions);
   const today = record(c.today);

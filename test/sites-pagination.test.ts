@@ -1,4 +1,4 @@
-import { mkdtemp } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -50,6 +50,7 @@ function harness() {
   const calls: { name: string; args: Args }[] = [];
   const out: string[] = [];
   const err: string[] = [];
+  const opened: string[] = [];
   const writer: Writer = { out: (s) => out.push(s), err: (s) => err.push(s) };
   const secrets = new MemoryStore();
   let configs: ConfigStore;
@@ -100,7 +101,9 @@ function harness() {
     configs,
     fetcher,
     interactive: false,
-    openBrowser: async () => {},
+    openBrowser: async (url) => {
+      opened.push(url);
+    },
     signal,
     now: () => clock,
     prompter: {
@@ -117,6 +120,7 @@ function harness() {
     tools,
     calls,
     out,
+    opened,
     json: () => JSON.parse(out[0]!),
     listCalls: () => calls.filter((c) => c.name === "list_sites"),
     async init() {
@@ -272,7 +276,7 @@ describe("pagination guards", () => {
     },
   );
 
-  it("a repeated cursor ends the list, still marked truncated", async () => {
+  it("a repeated cursor ends the list, still marked truncated, without duplicate sites", async () => {
     h.tools.list_sites = truncatedPage("same");
     expect(await h.run("--json", "sites", "list")).toBe(0);
     expect(h.listCalls().map((c) => c.args.cursor)).toEqual([
@@ -280,6 +284,9 @@ describe("pagination guards", () => {
       "same",
     ]);
     expect(h.json().data.truncated).toBe(true);
+    expect(
+      h.json().data.sites.map((s: { websiteId: string }) => s.websiteId),
+    ).toEqual(["w1", "w2"]);
   });
 
   it("a cursor is ignored when the page says it is the last", async () => {
@@ -328,7 +335,6 @@ const FAST: [string, string[]][] = [
   ["list_events", ["logs", "list", "--since", "24h"]],
   ["get_event_stats", ["logs", "stats", "--since", "7d"]],
   ["get_lead_drop", ["logs", "drop"]],
-  ["get_resend_options", ["logs", "resend-options", "--log", "l1"]],
   ["get_site_settings", ["settings", "get"]],
   ["get_alert_settings", ["alerts", "get"]],
   ["get_key_events", ["key-events", "get"]],
@@ -356,9 +362,10 @@ const CHECKED: [string, string[]][] = [
       "--yes",
     ],
   ],
-  // Reads by name that still change something on the server.
+  // Reads by name that still change something on the server, or omit orgId.
   ["check_dns", ["dns", "check"]],
   ["get_install_snippet", ["install", "snippet"]],
+  ["get_resend_options", ["logs", "resend-options", "--log", "l1"]],
 ];
 
 describe("the saved default site on reads", () => {
@@ -438,5 +445,68 @@ describe("the saved default site on reads", () => {
     expect(await h.run("--json", "sites", "health")).toBe(4);
     expect(h.json().error.code).toBe("ACCESS_DENIED");
     expect(h.calls.map((c) => c.name)).toEqual(["get_site_health"]);
+  });
+
+  it.each([
+    ...FAST,
+    [
+      "list_integrations",
+      ["integrations", "list", "--scope", "organization"],
+    ] as [string, string[]],
+    ["get_billing_link", ["billing", "link", "--open"]] as [string, string[]],
+  ])(
+    "%s rejects a saved default that moved to another organization",
+    async (tool, argv) => {
+      h.tools[tool] = () => ({
+        result: {
+          orgId: OTHER_ORG,
+          websiteId: "w240",
+          domain: "site240.com",
+          url: "https://crisper.io/other",
+          integrations: [{ integrationId: "secret_other" }],
+          events: [{ logId: "other_row" }],
+        },
+      });
+      h.opened.length = 0;
+      expect(await h.run("--json", ...argv)).toBe(2);
+      expect(h.json().error.code).toBe("INVALID_ARGUMENT");
+      expect(h.json().error.message).toBe(
+        "Your saved website belongs to a different organization.",
+      );
+      expect(h.json().data).toBeNull();
+      expect(h.opened).toEqual([]);
+    },
+  );
+
+  it("logs export rejects a moved default before writing any file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "crisperio-moved-export-"));
+    const output = join(dir, "logs.ndjson");
+    try {
+      h.tools.list_events = () => ({
+        result: {
+          orgId: OTHER_ORG,
+          websiteId: "w240",
+          events: [{ logId: "other_row" }],
+          nextCursor: null,
+        },
+      });
+      expect(
+        await h.run(
+          "--json",
+          "logs",
+          "export",
+          "--since",
+          "24h",
+          "--output",
+          output,
+        ),
+      ).toBe(2);
+      expect(h.json().error.message).toBe(
+        "Your saved website belongs to a different organization.",
+      );
+      await expect(access(output)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

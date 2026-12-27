@@ -8,6 +8,7 @@ import { type CommandContext } from "./context.js";
 import {
   type ResolveOptions,
   type TargetFlags,
+  assertFastDefaultOrg,
   resolveSite,
 } from "./target.js";
 
@@ -37,7 +38,8 @@ async function siteCall(
   args: Record<string, unknown> = {},
   options: ResolveOptions = {},
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags, options);
+  const resolved = await resolveSite(ctx, session, flags, options);
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -46,6 +48,7 @@ async function siteCall(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   return { orgId, site, d: record(data), data };
 }
 
@@ -426,9 +429,10 @@ export async function eventsVerify(
       { exit: EXIT.usage },
     );
 
-  const { site } = await resolveSite(ctx, session, flags, {
+  const resolved = await resolveSite(ctx, session, flags, {
     fastDefault: true,
   });
+  const { site } = resolved;
   const label = event === "Purchase" ? "purchase" : "lead";
   const interrupted = () =>
     new CliError("INTERRUPTED", "Stopped waiting.", { exit: EXIT.interrupted });
@@ -469,6 +473,7 @@ export async function eventsVerify(
         { signal: ctx.signal },
       );
       if (ctx.signal.aborted) throw interrupted();
+      assertFastDefaultOrg(resolved, data);
       last = data;
       lastError = null;
       const d = record(data);
