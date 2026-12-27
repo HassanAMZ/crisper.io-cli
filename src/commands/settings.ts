@@ -5,7 +5,7 @@ import { safeText } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
 import type { CommandContext } from "./context.js";
-import { type TargetFlags, resolveSite } from "./target.js";
+import { type TargetFlags, assertFastDefaultOrg, resolveSite } from "./target.js";
 
 type Flags = TargetFlags & {
   yes?: boolean;
@@ -55,13 +55,21 @@ export async function settingsCommand(
     if (flags.outgoing) input.outgoingLogId = flags.outgoing;
     if (flags.collection) input.eventCollection = flags.collection;
   }
-  const { site } = await resolveSite(ctx, session, flags, { fresh: write });
+  // Resend options omit orgId, so they still need a fresh site lookup.
+  const fastDefault = tool === "get_site_settings" || tool === "get_alert_settings";
+  const resolved = await resolveSite(ctx, session, flags, {
+    fastDefault,
+    fresh: !fastDefault,
+  });
+  const { site } = resolved;
   input.websiteId = site.websiteId;
   if (update && !flags.inputStdin) {
     const raw = await ctx.prompter.secret("Change JSON (hidden; see --help): ");
     Object.assign(input, parseChange(raw, tool));
   }
-  return callWithApproval(ctx, session, tool, input, flags, write);
+  const result = await callWithApproval(ctx, session, tool, input, flags, write);
+  assertFastDefaultOrg(resolved, result.data);
+  return result;
 }
 
 function parseChange(raw: string, tool: string) {

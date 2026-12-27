@@ -30,7 +30,7 @@ export async function sitesList(
   flags: TargetFlags,
 ) {
   const orgId = await resolveOrg(ctx, session, flags.org);
-  const result = await listSites(ctx, session, orgId, { fresh: true });
+  const result = await listSites(ctx, session, orgId);
   const current = session.profile.defaultSiteId ?? null;
   const domain = result.sites.find((s) => s.websiteId === current)?.domain;
   if (domain && domain !== session.profile.defaultSiteDomain)
@@ -86,7 +86,7 @@ export async function sitesUse(
     ({ orgId, site } = await resolveSite(ctx, session, flags, { fresh: true }));
   } else {
     orgId = await resolveOrg(ctx, session, flags.org);
-    const { sites } = await listSites(ctx, session, orgId, { fresh: true });
+    const { sites } = await listSites(ctx, session, orgId);
     if (sites.length === 0)
       throw new CliError(
         "CUSTOMER_ACTION_REQUIRED",
@@ -370,9 +370,7 @@ export async function sitesHealthAll(
   const signal = AbortSignal.any([ctx.signal, stop.signal]);
   const batch = { ...ctx, signal };
   const orgId = await resolveOrg(batch, session, flags.org);
-  const { sites, truncated } = await listSites(batch, session, orgId, {
-    allPages: true,
-  });
+  const { sites, truncated } = await listSites(batch, session, orgId);
   const results: Array<HealthRow | undefined> = Array.from({
     length: sites.length,
   });

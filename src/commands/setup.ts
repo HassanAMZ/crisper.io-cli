@@ -38,7 +38,10 @@ async function siteCall(
   args: Record<string, unknown> = {},
   options: ResolveOptions = {},
 ) {
-  const resolved = await resolveSite(ctx, session, flags, options);
+  const resolved = await resolveSite(ctx, session, flags, {
+    ...options,
+    fresh: !options.fastDefault,
+  });
   const { orgId, site } = resolved;
   const { data } = await callTool(
     session,

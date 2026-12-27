@@ -16,7 +16,7 @@ import { safeText, shellArg, table } from "../output.js";
 import { record } from "../record.js";
 import { type CommandContext } from "./context.js";
 import { EVENT_TYPES } from "./setup.js";
-import { type TargetFlags, resolveSite } from "./target.js";
+import { type TargetFlags, assertFastDefaultOrg, resolveSite } from "./target.js";
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
@@ -91,7 +91,8 @@ export async function logsList(
 ) {
   const limit = limitOf(flags.limit, 50);
   const window = windowArgs(flags);
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, { fastDefault: true });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -106,6 +107,7 @@ export async function logsList(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const events = Array.isArray(d.events) ? d.events.map(record) : [];
   const next = str(d.nextCursor);
@@ -309,7 +311,8 @@ export async function logsExport(
       },
     );
   const base = { ...windowArgs(flags), ...filterArgs(flags) };
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, { fastDefault: true });
+  const { orgId, site } = resolved;
   const header = format === "csv" ? CSV_COLUMNS.join(",") + "\n" : "";
   let temp: Awaited<ReturnType<typeof openTemp>> | undefined;
   let rowCount = 0;
@@ -359,6 +362,9 @@ export async function logsExport(
         throw error;
       }
 
+      // A moved site must discard the temporary file, even after earlier
+      // pages succeeded. Keep this outside transport failure recovery.
+      assertFastDefaultOrg(resolved, result.data);
       const d = record(result.data);
       const events = Array.isArray(d.events) ? d.events : [];
       if (events.length) {
@@ -510,7 +516,8 @@ export async function logsStats(
       });
   }
   const window = windowArgs(flags);
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, { fastDefault: true });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -524,6 +531,7 @@ export async function logsStats(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const rows = Array.isArray(d.rows) ? d.rows.map(record) : [];
   const coverage = record(d.coverage);
@@ -562,7 +570,8 @@ export async function logsDrop(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, { fastDefault: true });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -571,6 +580,7 @@ export async function logsDrop(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const summary = Array.isArray(d.summary)
     ? d.summary.filter((line): line is string => typeof line === "string")

@@ -252,6 +252,102 @@ describe("organizations with more than 100 sites", () => {
   });
 });
 
+describe("key-events apply --sites", () => {
+  const apply = (value: string) =>
+    h.run(
+      "--json",
+      "key-events",
+      "apply",
+      "--events",
+      "Purchase",
+      "--sites",
+      value,
+    );
+  const applied = () =>
+    h.calls.find((c) => c.name === "update_key_events_for_sites")?.args
+      .websiteIds;
+  /** Exactly these pages of 100, in order, and no others. */
+  const expectPages = (pages: number) =>
+    expect(h.listCalls().map((c) => c.args)).toEqual(
+      Array.from({ length: pages }, (_, i) => ({
+        orgId: ORG,
+        ...(i === 0 ? {} : { cursor: `c${i * PAGE}` }),
+      })),
+    );
+
+  beforeEach(() => {
+    h.tools.list_sites = paged({ [ORG]: sites(500) });
+  });
+
+  it.each([
+    ["w1,w2", ["w1", "w2"], 1],
+    ["w1,w240", ["w1", "w240"], 3],
+    ["w240,w1", ["w240", "w1"], 3],
+    ["w2,w1,w2", ["w2", "w1", "w2"], 1],
+    ["w1,w1", ["w1", "w1"], 1],
+    ["w500", ["w500"], 5],
+  ])(
+    "exact websiteIds %s stop at the page that completes them",
+    async (value, ids, pages) => {
+      await apply(value);
+      expect(applied()).toEqual(ids);
+      expectPages(pages);
+    },
+  );
+
+  it.each([
+    ["w1,site240.com", ["w1", "w240"]],
+    ["https://WWW.site2.com/,w1,site2.com", ["w2", "w1", "w2"]],
+    ["site1.com", ["w1"]],
+  ])("%s has a domain, so every page is read", async (value, ids) => {
+    await apply(value);
+    expect(applied()).toEqual(ids);
+    expectPages(5);
+  });
+
+  it.each(["w1,missing", "missing,w1", "w1,missing,nope.com"])(
+    "%s is refused only after every page, and nothing is changed",
+    async (value) => {
+      expect(await apply(value)).toBe(2);
+      expect(h.json().error).toMatchObject({
+        code: "INVALID_ARGUMENT",
+        message: "No website missing in this organization.",
+      });
+      expect(applied()).toBeUndefined();
+      expectPages(5);
+    },
+  );
+
+  it("an exact websiteId on a later page wins over an earlier domain", async () => {
+    const all = sites(250);
+    all[0]!.domain = "w240";
+    h.tools.list_sites = paged({ [ORG]: all });
+    await apply("w240");
+    expect(applied()).toEqual(["w240"]);
+    expectPages(3);
+  });
+
+  it("the first site with a domain wins, on one page or across pages", async () => {
+    const all = sites(250);
+    all[4]!.domain = "www.site3.com";
+    all[239]!.domain = "site3.com";
+    h.tools.list_sites = paged({ [ORG]: all });
+    await apply("site3.com");
+    expect(applied()).toEqual(["w3"]);
+    expectPages(3);
+  });
+
+  it("a site repeated on a later page keeps its first domain", async () => {
+    const all = sites(250);
+    all[150] = { ...site(1), domain: "renamed.com" };
+    h.tools.list_sites = paged({ [ORG]: all });
+    expect(await apply("renamed.com")).toBe(2);
+    expect(h.json().error.message).toBe(
+      "No website renamed.com in this organization.",
+    );
+  });
+});
+
 describe("pagination guards", () => {
   const truncatedPage = (nextCursor?: unknown) => () => ({
     result: {
