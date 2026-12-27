@@ -1,6 +1,12 @@
 import { CliError, EXIT } from "../errors.js";
 import { record } from "../record.js";
-import { OAUTH_TIMEOUT_MS, type TokenSet, tokenSetFrom } from "./device.js";
+import {
+  OAUTH_TIMEOUT_MS,
+  oauthJson,
+  oauthSignal,
+  type TokenSet,
+  tokenSetFrom,
+} from "./device.js";
 
 export { OAUTH_TIMEOUT_MS };
 
@@ -17,11 +23,13 @@ export async function refreshTokens(
     clientId: string;
     refreshToken: string;
     resource: string;
+    signal?: AbortSignal | undefined;
   },
   fetcher: typeof fetch = fetch,
   now: () => number = Date.now,
 ): Promise<TokenSet> {
   let response: Response;
+  let body: unknown;
   try {
     response = await fetcher(args.tokenEndpoint, {
       method: "POST",
@@ -35,17 +43,21 @@ export async function refreshTokens(
         client_id: args.clientId,
         resource: args.resource,
       }),
-      signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
+      signal: oauthSignal(args.signal),
       ...NO_REDIRECT,
     });
+    body = await oauthJson(response);
   } catch {
+    if (args.signal?.aborted)
+      throw new CliError("INTERRUPTED", "Interrupted.", {
+        exit: EXIT.interrupted,
+      });
     throw new CliError("NETWORK_ERROR", "Could not refresh your sign-in.", {
       exit: EXIT.failure,
       retryable: true,
       next: "Check your connection and try again.",
     });
   }
-  const body: unknown = await response.json().catch(() => ({}));
   const fields = record(body);
   if (response.ok) {
     const tokens = tokenSetFrom(fields, now());
@@ -84,6 +96,7 @@ export async function revokeToken(
     clientId: string;
     token: string;
     tokenTypeHint: "access_token" | "refresh_token";
+    signal?: AbortSignal | undefined;
   },
   fetcher: typeof fetch = fetch,
 ): Promise<boolean> {
@@ -96,11 +109,38 @@ export async function revokeToken(
         token_type_hint: args.tokenTypeHint,
         client_id: args.clientId,
       }),
-      signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
+      signal: oauthSignal(args.signal),
       ...NO_REDIRECT,
     });
+    await response.body?.cancel().catch(() => {});
     return response.ok;
   } catch {
     return false;
   }
+}
+
+/** Start both requests in token-hint order. A missing token needs no revoke. */
+export async function revokeTokens(
+  args: {
+    revocationEndpoint: string;
+    clientId: string;
+    signal?: AbortSignal | undefined;
+  },
+  refresh: string | null,
+  access: string | null,
+  fetcher: typeof fetch = fetch,
+) {
+  const results = await Promise.all([
+    !refresh ||
+      revokeToken(
+        { ...args, token: refresh, tokenTypeHint: "refresh_token" },
+        fetcher,
+      ),
+    !access ||
+      revokeToken(
+        { ...args, token: access, tokenTypeHint: "access_token" },
+        fetcher,
+      ),
+  ]);
+  return results.every(Boolean);
 }

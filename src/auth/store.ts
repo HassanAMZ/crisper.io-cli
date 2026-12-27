@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { SERVICE_NAME } from "../config.js";
 import { CliError, EXIT } from "../errors.js";
@@ -44,17 +45,23 @@ export const storageUnavailable = (cause: unknown) =>
 
 export class KeyringStore implements SecretStore {
   private lib: Promise<typeof import("@napi-rs/keyring")> | null = null;
+  private entries = new Map<string, import("@napi-rs/keyring").AsyncEntry>();
   constructor(private readonly service = SERVICE_NAME) {}
 
   private async entry(name: string) {
     this.lib ??= import("@napi-rs/keyring").catch((e) => {
+      this.lib = null;
       throw storageUnavailable(e);
     });
-    const { Entry } = await this.lib;
+    const { AsyncEntry } = await this.lib;
+    const cached = this.entries.get(name);
+    if (cached) return cached;
     try {
-      return new Entry(this.service, name, {
+      const entry = new AsyncEntry(this.service, name, {
         linux: { store: "secret-service" },
       });
+      this.entries.set(name, entry);
+      return entry;
     } catch (e) {
       throw storageUnavailable(e);
     }
@@ -63,7 +70,7 @@ export class KeyringStore implements SecretStore {
   async get(name: string) {
     const entry = await this.entry(name);
     try {
-      return entry.getPassword() ?? null;
+      return await entry.getPassword();
     } catch (e) {
       throw storageUnavailable(e);
     }
@@ -71,7 +78,7 @@ export class KeyringStore implements SecretStore {
   async set(name: string, value: string) {
     const entry = await this.entry(name);
     try {
-      entry.setPassword(value);
+      await entry.setPassword(value);
     } catch (e) {
       throw storageUnavailable(e);
     }
@@ -80,7 +87,7 @@ export class KeyringStore implements SecretStore {
     const entry = await this.entry(name);
     try {
       // false means it was already absent; a locked store throws.
-      entry.deletePassword();
+      await entry.deletePassword();
     } catch (e) {
       throw storageUnavailable(e);
     }
@@ -143,6 +150,24 @@ export function configDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), SERVICE_NAME);
 }
 
+// Windows can briefly deny reads or replacement while another handle is open.
+// Keep the original error if sharing never clears. An empty config means logout.
+async function retrySharingError<T>(operation: () => Promise<T>): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await operation();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        retry >= 5 ||
+        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")
+      )
+        throw error;
+      await sleep(10 * (retry + 1));
+    }
+  }
+}
+
 export class ConfigStore {
   readonly file: string;
   constructor(file = join(configDir(), "config.json")) {
@@ -156,34 +181,53 @@ export class ConfigStore {
 
   async read(): Promise<ConfigFile> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.file, "utf8"));
+      const data = await retrySharingError(() => readFile(this.file, "utf8"));
+      const parsed: Partial<ConfigFile> | null = JSON.parse(data);
       if (
-        parsed &&
-        typeof parsed === "object" &&
-        (parsed as ConfigFile).version === 1 &&
-        typeof (parsed as ConfigFile).profiles === "object"
+        parsed?.version === 1 &&
+        parsed.profiles &&
+        typeof parsed.profiles === "object" &&
+        !Array.isArray(parsed.profiles)
       )
         return parsed as ConfigFile;
-    } catch {
-      // Missing or unreadable: start fresh. Secrets are keyed separately.
+    } catch (error) {
+      if (
+        !(error instanceof SyntaxError) &&
+        (error as NodeJS.ErrnoException).code !== "ENOENT"
+      )
+        throw error;
     }
     return { version: 1, profiles: {} };
   }
 
-  /**
-   * Atomic, owner-only. The directory is ours, so its mode is tightened on
-   * every write (POSIX). Windows keeps the user profile's inherited ACL.
-   */
-  async write(config: ConfigFile) {
+  private directoryReady = false;
+
+  private async ensureDirectory() {
     const dir = dirname(this.file);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700).catch(() => {});
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify(config, null, 2) + "\n", {
-      mode: 0o600,
-    });
-    await chmod(tmp, 0o600).catch(() => {});
-    await rename(tmp, this.file);
+    this.directoryReady = true;
+  }
+
+  /** Atomic, owner-only, with a distinct temporary file even within one process. */
+  async write(config: ConfigFile) {
+    if (!this.directoryReady) await this.ensureDirectory();
+    const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
+    const data = JSON.stringify(config, null, 2) + "\n";
+    const write = () => writeFile(tmp, data, { flag: "wx", mode: 0o600 });
+    try {
+      try {
+        await write();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await this.ensureDirectory();
+        await write();
+      }
+      await retrySharingError(() => rename(tmp, this.file));
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 
   async remove() {

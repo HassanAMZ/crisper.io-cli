@@ -9,7 +9,7 @@ import {
   saveSession,
 } from "../auth/session.js";
 import { type Profile, secretName } from "../auth/store.js";
-import { revokeToken } from "../auth/tokens.js";
+import { revokeTokens } from "../auth/tokens.js";
 import { requireClientId } from "../config.js";
 import { CliError, EXIT } from "../errors.js";
 import { waiting } from "../net.js";
@@ -23,6 +23,7 @@ const depsOf = (ctx: CommandContext): SessionDeps => ({
   configs: ctx.configs,
   fetcher: ctx.fetcher,
   now: ctx.now,
+  signal: ctx.signal,
 });
 
 /**
@@ -153,22 +154,18 @@ export async function login(
       tokens,
     });
   } catch (error) {
-    // Clerk has already issued the tokens: never leave them live unstored.
+    // A cancelled login still needs a chance to revoke unstored tokens.
     if (meta.revocationEndpoint)
-      for (const [token, hint] of [
-        [tokens.refreshToken, "refresh_token"],
-        [tokens.accessToken, "access_token"],
-      ] as const)
-        if (token)
-          await revokeToken(
-            {
-              revocationEndpoint: meta.revocationEndpoint,
-              clientId,
-              token,
-              tokenTypeHint: hint,
-            },
-            ctx.fetcher,
-          );
+      await revokeTokens(
+        {
+          revocationEndpoint: meta.revocationEndpoint,
+          clientId,
+          signal: ctx.signal.aborted ? AbortSignal.timeout(1_000) : ctx.signal,
+        },
+        tokens.refreshToken,
+        tokens.accessToken,
+        ctx.fetcher,
+      );
     throw error;
   }
 
@@ -188,7 +185,18 @@ export async function login(
   try {
     ({ organizations, userId } = await fetchOrganizations(ctx, session));
   } catch (error) {
-    await session.signOut().catch(() => clearSession(deps, session.profile));
+    // An already-aborted signal would skip cleanup of this unverified sign-in;
+    // give the fallback clear its own fresh budget and never mask the original error.
+    const cleanupSignal = () =>
+      ctx.signal.aborted ? AbortSignal.timeout(1_000) : ctx.signal;
+    await session
+      .signOut({ signal: cleanupSignal() })
+      .catch(() =>
+        clearSession(
+          { ...deps, signal: AbortSignal.timeout(1_000) },
+          session.profile,
+        ).catch(() => {}),
+      );
     throw error;
   }
   const samePerson =

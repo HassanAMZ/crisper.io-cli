@@ -30,6 +30,36 @@ describe("retryingFetch", () => {
     expect(calls).toBe(3);
   });
 
+  const notFound = { code: "ENOTFOUND", syscall: "getaddrinfo" };
+  const tryAgain = { code: "EAI_AGAIN", syscall: "getaddrinfo" };
+  it.each([
+    ["ENOTFOUND", notFound],
+    ["EAI_AGAIN", tryAgain],
+    ["aggregated DNS failures", new AggregateError([notFound, tryAgain])],
+  ])("recovers on the second attempt after %s", async (_, cause) => {
+    const error = new TypeError("fetch failed", { cause });
+    expect(isConnectFailure(error)).toBe(true);
+    const response = new Response("ok");
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(response);
+    const res = await retryingFetch(fetcher, noSleep)("https://crisper.io");
+    expect(res).toBe(response);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["ENOTFOUND", "EAI_AGAIN"])(
+    "accepts %s without a syscall but rejects non-DNS syscalls",
+    (code) => {
+      expect(isConnectFailure(connectError(code))).toBe(true);
+      for (const syscall of ["read", "write", "connect"]) {
+        const error = new TypeError("fetch failed", { cause: { code, syscall } });
+        expect(isConnectFailure(error)).toBe(false);
+      }
+    },
+  );
+
   it("gives up after three tries", async () => {
     let calls = 0;
     const fetcher = (async () => {

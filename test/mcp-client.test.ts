@@ -417,8 +417,9 @@ describe("Streamable HTTP", () => {
   it.each([false, true])(
     "refreshes once on 401 (second attempt rejected: %s)",
     async (rejectAgain) => {
-      const accessToken = vi.fn(async (options?: { forceRefresh?: boolean }) =>
-        options?.forceRefresh ? "new" : "old",
+      const { signal } = new AbortController();
+      const accessToken = vi.fn<Session["accessToken"]>(
+        async (options) => (options?.forceRefresh ? "new" : "old"),
       );
       const fetcher = server(({ method }, init) => {
         if (
@@ -434,11 +435,17 @@ describe("Streamable HTTP", () => {
         "list_sites",
         {},
         fetcher,
+        { signal },
       );
       if (rejectAgain)
         await expect(result).rejects.toMatchObject({ code: "AUTH_EXPIRED" });
       else await expect(result).resolves.toMatchObject({ data: { ok: true } });
-      expect(accessToken.mock.calls).toEqual([[], [{ forceRefresh: true }]]);
+      expect(accessToken.mock.calls).toEqual([
+        [{ signal }],
+        [{ forceRefresh: true, signal }],
+      ]);
+      for (const [options] of accessToken.mock.calls)
+        expect(options?.signal).toBe(signal);
     },
   );
 

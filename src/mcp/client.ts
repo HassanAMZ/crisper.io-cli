@@ -450,7 +450,7 @@ async function callToolNow(
   try {
     return await once(
       origin,
-      await session.accessToken(),
+      await session.accessToken({ signal }),
       name,
       args,
       options,
@@ -463,7 +463,7 @@ async function callToolNow(
   try {
     return await once(
       origin,
-      await session.accessToken({ forceRefresh: true }),
+      await session.accessToken({ forceRefresh: true, signal }),
       name,
       args,
       options,

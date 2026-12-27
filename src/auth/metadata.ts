@@ -1,6 +1,6 @@
 import { CliError, EXIT } from "../errors.js";
 import { isRecord } from "../record.js";
-import { oauthSignal } from "./device.js";
+import { oauthJson, oauthSignal } from "./device.js";
 
 /**
  * Everything the CLI needs to sign in comes from two public documents: the
@@ -39,16 +39,22 @@ async function fetchJson(
   fetcher: typeof fetch,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  let response: Response;
+  let body: unknown;
   try {
-    response = await fetcher(url, {
+    const response = await fetcher(url, {
       headers: { accept: "application/json" },
       // Discovery decides where credentials go: a redirect is not followed.
       redirect: "manual",
       // A stalled server ends in a timeout, and Ctrl-C stops it at once.
       signal: oauthSignal(signal),
     });
-  } catch {
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw invalid(`${new URL(url).pathname} answered ${response.status}`);
+    }
+    body = await oauthJson(response);
+  } catch (error) {
+    if (error instanceof CliError) throw error;
     if (signal?.aborted) throw cancelled();
     throw new CliError(
       "NETWORK_ERROR",
@@ -60,9 +66,6 @@ async function fetchJson(
       },
     );
   }
-  if (!response.ok)
-    throw invalid(`${new URL(url).pathname} answered ${response.status}`);
-  const body: unknown = await response.json().catch(() => null);
   if (!isRecord(body)) throw invalid("not JSON");
   return body;
 }
