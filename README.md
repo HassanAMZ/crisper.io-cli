@@ -105,6 +105,14 @@ Site commands take `--org <orgId>` and `--site <domain or id>`. `orgs create`, `
 
 Add `--json` before the command for a single machine-readable envelope: `schemaVersion`, `command`, `ok`, `context`, `data`, `error`, `meta`. Exit codes: 0 ok, 1 failure, 2 usage, 3 not signed in, 4 no access, 5 rate limited, 6 needs your action, 7 unavailable, 8 unconfirmed, 130 interrupted.
 
+Use `crisper sites health --all` to check the selected organization, or pass
+`--org <orgId>` to choose another. Omit `--site`. Up to five checks run at once.
+With `--json`, `data.sites` follows the website list order. A completed batch
+exits 0 even if individual checks failed. Inspect `data.summary.checked` for
+successes, `data.summary.failed` and each failed site's `error` for failures,
+and `data.truncated` for an incomplete list. Rate limits stop the batch with
+exit 5 and `error.retryAfterSeconds`.
+
 ## How it keeps you safe
 
 - You never type a sign-in password or token into the terminal. Platform tokens use a hidden prompt or piped stdin. Sign-in happens on Crisper's own page, and the login can use every organization your account belongs to; the server checks that on every command.

@@ -139,7 +139,15 @@ export function createProgram(deps: ProgramDeps = {}): {
       ...(ctx?.resolved.siteId ? { siteId: ctx.resolved.siteId } : {}),
     });
     try {
-      const flags = activeCommand.opts<{ org?: string; site?: string }>();
+      const flags = activeCommand.opts<Target & { all?: boolean }>();
+      if (name === "sites health" && flags.all && flags.site !== undefined)
+        throw new CliError(
+          "INVALID_ARGUMENT",
+          "Use either --all or --site, not both.",
+          {
+            exit: EXIT.usage,
+          },
+        );
       validateOrg(flags.org);
       validateSite(flags.site);
       if (name === "orgs use") validateOrg(activeCommand.args[0]);
@@ -386,11 +394,13 @@ export function createProgram(deps: ProgramDeps = {}): {
   withSite(
     sites
       .command("health")
+      .option("--all", "check every website in the organization")
       .description("purchases and leads received today and this week"),
-  ).action((flags: Target) =>
-    signedIn("sites health", async (ctx, session) =>
-      (await import("./commands/sites.js")).sitesHealth(ctx, session, flags),
-    ),
+  ).action((flags: Target & { all?: boolean }) =>
+    signedIn("sites health", async (ctx, session) => {
+      const { sitesHealth, sitesHealthAll } = await import("./commands/sites.js");
+      return (flags.all ? sitesHealthAll : sitesHealth)(ctx, session, flags);
+    }),
   );
   sites
     .command("add <domain>")

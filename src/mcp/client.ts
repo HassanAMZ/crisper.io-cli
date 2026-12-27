@@ -430,7 +430,8 @@ export function callTool(
   return waiting(() => callToolNow(...args));
 }
 
-async function callToolNow(
+/** A batch can wrap all its requests in a single progress indicator. */
+export async function callToolNow(
   session: Session,
   origin: string,
   name: string,
@@ -447,23 +448,18 @@ async function callToolNow(
 ): Promise<ToolResult> {
   const options = { ...request, fetcher };
   const { signal } = options;
+  let token: string | undefined;
   try {
-    return await once(
-      origin,
-      await session.accessToken({ signal }),
-      name,
-      args,
-      options,
-      write,
-    );
+    token = await session.accessToken({ signal });
+    return await once(origin, token, name, args, options, write);
   } catch (error) {
-    if (!isUnauthorized(error))
+    if (!token || signal?.aborted || !isUnauthorized(error))
       throw mapTransport(signal?.aborted ? abortError() : error, write);
   }
   try {
     return await once(
       origin,
-      await session.accessToken({ forceRefresh: true, signal }),
+      await session.accessToken({ forceRefresh: true, rejectedToken: token, signal }),
       name,
       args,
       options,

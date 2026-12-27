@@ -24,6 +24,7 @@ export type Session = {
   /** Current access token: refreshed if needed. Never log or print it. */
   accessToken(options?: {
     forceRefresh?: boolean;
+    rejectedToken?: string;
     signal?: AbortSignal | undefined;
   }): Promise<string>;
   /**
@@ -439,7 +440,11 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
 
   const session: Session = {
     profile,
-    async accessToken({ forceRefresh = false, signal = deps.signal } = {}) {
+    async accessToken({
+      forceRefresh = false,
+      rejectedToken,
+      signal = deps.signal,
+    } = {}) {
       signal?.throwIfAborted();
       if (signedOut) throw authRequired();
       if (refreshing) return raceSignal(refreshing, signal);
@@ -463,7 +468,10 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
           return stored;
         }
       }
-      const rejected = forceRefresh ? (cachedToken ?? readAccess()) : null;
+      // Another worker may already have replaced the token behind this 401.
+      const rejected = forceRefresh
+        ? (rejectedToken ?? cachedToken ?? readAccess())
+        : null;
       cachedToken = null;
       cachedConfigTag = null;
       const inFlight = Promise.resolve(rejected)

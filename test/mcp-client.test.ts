@@ -442,7 +442,7 @@ describe("Streamable HTTP", () => {
       else await expect(result).resolves.toMatchObject({ data: { ok: true } });
       expect(accessToken.mock.calls).toEqual([
         [{ signal }],
-        [{ forceRefresh: true, signal }],
+        [{ forceRefresh: true, rejectedToken: "old", signal }],
       ]);
       for (const [options] of accessToken.mock.calls)
         expect(options?.signal).toBe(signal);

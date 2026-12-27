@@ -53,28 +53,57 @@ export async function listSites(
   ctx: CommandContext,
   session: Session,
   orgId: string,
-  { fresh = false } = {},
+  { fresh = false, allPages = false } = {},
 ): Promise<SiteList> {
   const cache = ctx.shell?.sites;
-  if (fresh) cache?.delete(orgId);
+  if (fresh || allPages) cache?.delete(orgId);
   const cached = cache?.get(orgId);
   if (cached) return cached;
+  const sites: Site[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 1; ; page++) {
+    const result = await listSitesPage(ctx, session, orgId, cursor);
+    sites.push(...result.sites);
+    const { truncated, nextCursor } = result;
+    if (
+      !allPages ||
+      !truncated ||
+      page >= 50 ||
+      typeof nextCursor !== "string" ||
+      !nextCursor ||
+      seen.has(nextCursor)
+    ) {
+      const list = { orgId, sites, truncated };
+      cache?.set(orgId, list);
+      return list;
+    }
+    seen.add(nextCursor);
+    cursor = nextCursor;
+  }
+}
+
+async function listSitesPage(
+  ctx: CommandContext,
+  session: Session,
+  orgId: string,
+  cursor: string | undefined,
+) {
   const { data } = await callTool(
     session,
     ctx.config.origin,
     "list_sites",
-    { orgId },
+    cursor ? { orgId, cursor } : { orgId },
     ctx.fetcher,
     { signal: ctx.signal },
   );
-  const d = data as { sites?: unknown; truncated?: unknown } | null;
-  if (!d || !Array.isArray(d.sites))
+  if (!isRecord(data) || !Array.isArray(data.sites))
     throw new CliError(
       "CAPABILITY_UNAVAILABLE",
       "Crisper answered in a shape this version of the CLI doesn't understand.",
       { exit: EXIT.unavailable, next: "Update the CLI: npx crisperio@latest" },
     );
-  const sites = d.sites.flatMap((item): Site[] => {
+  const sites = data.sites.flatMap((item): Site[] => {
     if (!isRecord(item)) return [];
     const s = item;
     if (typeof s.websiteId !== "string" || typeof s.domain !== "string")
@@ -89,9 +118,11 @@ export async function listSites(
       },
     ];
   });
-  const result = { orgId, sites, truncated: d.truncated === true };
-  cache?.set(orgId, result);
-  return result;
+  return {
+    sites,
+    truncated: data.truncated === true,
+    nextCursor: data.nextCursor,
+  };
 }
 
 /**
