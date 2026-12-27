@@ -16,6 +16,8 @@ export type Site = {
   dashboardUrl: string | null;
 };
 
+export type SiteList = { orgId: string; sites: Site[]; truncated: boolean };
+
 export type TargetFlags = { org?: string; site?: string };
 
 /**
@@ -27,7 +29,7 @@ export async function resolveOrg(
   session: Session,
   flag: string | undefined,
 ): Promise<string> {
-  const chosen = flag ?? session.profile.defaultOrgId;
+  const chosen = flag ?? session.profile.defaultOrgId ?? ctx.resolved.orgId;
   if (chosen) return (ctx.resolved.orgId = chosen);
   const { organizations } = await fetchOrganizations(ctx, session);
   if (organizations.length === 1)
@@ -51,7 +53,12 @@ export async function listSites(
   ctx: CommandContext,
   session: Session,
   orgId: string,
-): Promise<{ orgId: string; sites: Site[]; truncated: boolean }> {
+  { fresh = false } = {},
+): Promise<SiteList> {
+  const cache = ctx.shell?.sites;
+  if (fresh) cache?.delete(orgId);
+  const cached = cache?.get(orgId);
+  if (cached) return cached;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -82,7 +89,9 @@ export async function listSites(
       },
     ];
   });
-  return { orgId, sites, truncated: d.truncated === true };
+  const result = { orgId, sites, truncated: d.truncated === true };
+  cache?.set(orgId, result);
+  return result;
 }
 
 /**
@@ -97,14 +106,20 @@ export async function resolveSite(
 ): Promise<{ orgId: string; site: Site }> {
   const orgId = await resolveOrg(ctx, session, flags.org);
   const wanted = flags.site ?? session.profile.defaultSiteId ?? null;
-  const { sites, truncated } = await listSites(ctx, session, orgId);
-  const found = (site: Site) => {
+  const cached = ctx.shell?.sites.get(orgId);
+  let list = cached ?? (await listSites(ctx, session, orgId));
+  let site = matchSite(list, wanted);
+  // A site may have been added in another terminal or the dashboard.
+  if (!site && cached) {
+    list = await listSites(ctx, session, orgId, { fresh: true });
+    site = matchSite(list, wanted);
+  }
+  if (site) {
     ctx.resolved.siteId = site.websiteId;
     return { orgId, site };
-  };
+  }
+  const { sites, truncated } = list;
   if (!wanted) {
-    // A truncated list may hide other sites, so "the only one" can't be trusted.
-    if (sites.length === 1 && !truncated) return found(sites[0]!);
     const none = sites.length === 0 && !truncated;
     throw new CliError(
       none ? "CUSTOMER_ACTION_REQUIRED" : "INVALID_ARGUMENT",
@@ -119,11 +134,6 @@ export async function resolveSite(
       },
     );
   }
-  const byId = sites.find((s) => s.websiteId === wanted);
-  if (byId) return found(byId);
-  const domain = normalizeDomain(wanted);
-  const byDomain = sites.find((s) => normalizeDomain(s.domain) === domain);
-  if (byDomain) return found(byDomain);
   if (!flags.site)
     // The saved default came from `crisper sites use` in another organization.
     throw new CliError(
@@ -144,6 +154,15 @@ export async function resolveSite(
       next: "Run `crisper sites list` to see your websites.",
     },
   );
+}
+
+function matchSite({ sites, truncated }: SiteList, wanted: string | null) {
+  // A truncated list may hide other sites, so "the only one" can't be trusted.
+  if (!wanted) return sites.length === 1 && !truncated ? sites[0] : undefined;
+  const byId = sites.find((s) => s.websiteId === wanted);
+  if (byId) return byId;
+  const domain = normalizeDomain(wanted);
+  return sites.find((s) => normalizeDomain(s.domain) === domain);
 }
 
 /** Ask which website to use, with the arrow keys. Null when skipped. */

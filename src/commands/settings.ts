@@ -26,9 +26,8 @@ export async function settingsCommand(
   flags: Flags,
   tool: string,
 ) {
-  const { site } = await resolveSite(ctx, session, flags);
   const write = tool.startsWith("update_") || tool === "resend_event";
-  const input: Record<string, unknown> = { websiteId: site.websiteId };
+  const input: Record<string, unknown> = {};
   approvalFlagsOrThrow(flags);
   if (flags.confirmation) input.confirmation = flags.confirmation;
   if (tool.startsWith("update_")) {
@@ -78,6 +77,7 @@ export async function settingsCommand(
     if (flags.outgoing) input.outgoingLogId = flags.outgoing;
     if (flags.collection) input.eventCollection = flags.collection;
   }
+  input.websiteId = (await resolveSite(ctx, session, flags)).site.websiteId;
   return callWithApproval(ctx, session, tool, input, flags, write);
 }
 

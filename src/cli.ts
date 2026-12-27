@@ -44,6 +44,8 @@ export type Outcome = {
 };
 
 export type ProgramDeps = {
+  /** Interactive shells own the lifetime of their connections. */
+  keepConnections?: boolean;
   /** Builds the per-invocation context; tests inject fakes here. */
   context?: (mode: OutputMode, signal: AbortSignal) => CommandContext;
   writer?: Writer;
@@ -122,6 +124,13 @@ export function createProgram(deps: ProgramDeps = {}): {
     let out: Writer = writer;
     let mcp: typeof import("./mcp/client.js") | undefined;
     let ctx: CommandContext | null = null;
+    const authChange = name === "login" || name === "logout";
+    const targetChange = [
+      "sites add",
+      "sites use",
+      "orgs use",
+      "orgs create",
+    ].includes(name);
     const started = performance.now();
     // Origin plus whatever org and site the command resolved before it ended.
     const contextOf = (): Context => ({
@@ -140,9 +149,17 @@ export function createProgram(deps: ProgramDeps = {}): {
       const makeContext =
         deps.context ?? (await import("./commands/context.js")).defaultContext;
       ctx = makeContext(mode, signal);
+      if (ctx.shell && authChange) {
+        // Login must verify the newly saved session, even on a second login.
+        delete ctx.shell.session;
+        ctx.shell.sites.clear();
+        delete ctx.shell;
+      }
+      if (targetChange) ctx.shell?.sites.clear();
       ctx.argv = [...argv];
       out = ctx.writer;
-      if (COMMAND_TOOLS[name]?.length) mcp = await import("./mcp/client.js");
+      if (authChange || COMMAND_TOOLS[name]?.length)
+        mcp = await import("./mcp/client.js");
       const outcome = await work(ctx);
       emit(
         mode,
@@ -161,6 +178,12 @@ export function createProgram(deps: ProgramDeps = {}): {
       exitCode = EXIT.ok;
     } catch (error) {
       const err = sanitize(error);
+      if (err.code === "ACCESS_DENIED" || err.exit === EXIT.auth)
+        ctx?.shell?.sites.clear();
+      if (ctx?.shell && err.exit === EXIT.auth) {
+        delete ctx.shell.session;
+        await mcp?.closeConnections();
+      }
       emit(
         mode,
         envelope(name, contextOf(), { ok: false, error: err }),
@@ -169,7 +192,8 @@ export function createProgram(deps: ProgramDeps = {}): {
       );
       exitCode = err.exit;
     } finally {
-      await mcp?.closeConnections();
+      if (targetChange) ctx?.shell?.sites.clear();
+      if (!deps.keepConnections || authChange) await mcp?.closeConnections();
     }
     if (mode.timing)
       out.err(

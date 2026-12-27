@@ -1,0 +1,319 @@
+import { getEventListeners } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+
+import { saveSession } from "../src/auth/session.js";
+import { ConfigStore, MemoryStore } from "../src/auth/store.js";
+import { createProgram, type ProgramDeps } from "../src/cli.js";
+import { defaultContext } from "../src/commands/context.js";
+import { matchSiteIds } from "../src/commands/key-events.js";
+import { createShellRunner } from "../src/shell.js";
+
+const orgId = "org_0000000001";
+const other = "org_0000000002";
+const status = ["sites", "status", "--json"];
+const site = (i: number) => ({
+  websiteId: `id${i}`,
+  domain: `shop${i}.example.com`,
+  siteType: "shopify",
+  dashboardUrl: null,
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+async function fixture(defaultOrgId: string | null = orgId) {
+  const dir = await mkdtemp(join(tmpdir(), "crisper-shell-"));
+  const configs = new ConfigStore(join(dir, "config.json"));
+  const secrets = new MemoryStore();
+  const config = {
+    origin: "https://example.org",
+    clientId: "cid",
+    scope: "profile",
+  };
+  let clock = Date.now();
+  const profile = await saveSession(
+    { configs, secrets, config },
+    {
+      ...config,
+      issuer: config.origin,
+      resource: config.origin + "/api/mcp",
+      tokenEndpoint: config.origin + "/token",
+      revocationEndpoint: config.origin + "/revoke",
+      tokens: {
+        accessToken: "access",
+        refreshToken: "refresh",
+        expiresAt: clock + 3600000,
+        scope: null,
+      },
+    },
+  );
+  Object.assign(profile, { defaultOrgId, defaultSiteId: "id0" });
+  await configs.write({ version: 1, profiles: { [config.origin]: profile } });
+  const get = vi.spyOn(secrets, "get");
+  const close = vi.spyOn(StreamableHTTPClientTransport.prototype, "close");
+  const calls: string[] = [];
+  const timed: string[] = [];
+  const output: string[] = [];
+  const writer = { out: (s: string) => output.push(s), err: () => {} };
+  const state = {
+    sites: [site(0)],
+    fail: 0,
+    interrupt: null as AbortController | null,
+    aborted: false,
+    applied: [] as string[],
+  };
+  const context: NonNullable<ProgramDeps["context"]> = (mode, signal) => ({
+    ...defaultContext(mode, signal),
+    config,
+    configs,
+    secrets,
+    writer,
+    interactive: true,
+    now: () => clock,
+    prompter: {
+      choose: async () => "id0",
+      stdin: async () => "{",
+      secret: async () => "{",
+      ask: async () => "",
+    },
+    fetcher: async (url, init) => {
+      if (String(url) === profile.revocationEndpoint) return new Response(null);
+      if (String(url) === profile.tokenEndpoint) {
+        calls.push("refresh");
+        return Response.json({
+          access_token: "next",
+          expires_in: 3600,
+          token_type: "Bearer",
+        });
+      }
+      const rpc = JSON.parse(String(init?.body));
+      const name = rpc.params?.name ?? rpc.method;
+      calls.push(name);
+      if (mode.timing) timed.push(name);
+      if (rpc.id === undefined) return new Response(null, { status: 202 });
+      const reply = (result: unknown) =>
+        Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+      if (name === "initialize")
+        return reply({
+          protocolVersion: "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fake", version: "1" },
+        });
+      const args = rpc.params.arguments;
+      if (name === "get_site_setup") {
+        if (state.interrupt) {
+          state.interrupt.abort();
+          state.interrupt = null;
+          state.aborted = Boolean(init?.signal?.aborted);
+          init?.signal?.throwIfAborted();
+        }
+        const failure = state.fail;
+        state.fail = 0;
+        if (failure === 401) return new Response(null, { status: 401 });
+        if (failure === 403)
+          return reply({
+            isError: true,
+            content: [],
+            _meta: { "io.crisper/errorCode": "site_unavailable" },
+          });
+      }
+      if (name === "update_key_events_for_sites")
+        state.applied = args.websiteIds;
+      const data: Record<string, unknown> = {
+        get_connection: { organizations: [{ orgId }] },
+        list_sites: { sites: args.orgId === other ? [site(1)] : state.sites },
+        create_site: site(0),
+        update_key_events_for_sites: { status: "updated" },
+      };
+      return reply({ content: [], structuredContent: data[name] ?? {} });
+    },
+  });
+  const runner = createShellRunner({ context, writer });
+  onTestFinished(async () => {
+    await runner.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return {
+    ...runner,
+    get,
+    calls,
+    closeSpy: close,
+    state,
+    timed,
+    output,
+    configs,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    once: (argv: string[]) => createProgram({ context, writer }).run(argv),
+    count: (name: string) => calls.filter((v) => v === name).length,
+  };
+}
+
+it("uses one handshake, one site list and one credential read in ten commands", async () => {
+  const h = await fixture();
+  for (let i = 0; i < 10; i++) expect(await h.run(status)).toBe(0);
+  expect(h.calls).toEqual([
+    "initialize",
+    "notifications/initialized",
+    "list_sites",
+    ...Array(10).fill("get_site_setup"),
+  ]);
+  expect(h.get).toHaveBeenCalledTimes(1);
+  expect(h.closeSpy).not.toHaveBeenCalled();
+  await h.close();
+  expect(h.closeSpy).toHaveBeenCalledTimes(1);
+});
+
+it("uses the current fetcher and signal and detaches SDK listeners after each command", async () => {
+  const h = await fixture();
+  const first = new AbortController();
+  expect(await h.run(status, first.signal)).toBe(0);
+  expect(getEventListeners(first.signal, "abort")).toHaveLength(0);
+  first.abort();
+  const second = new AbortController();
+  h.state.interrupt = second;
+  expect(await h.run([...status, "--timing"], second.signal)).toBe(130);
+  expect(h.count("initialize")).toBe(1);
+  expect(h.timed).toContain("get_site_setup");
+  expect(h.state.aborted).toBe(true);
+  expect(await h.run(status)).toBe(0);
+});
+
+it.each([
+  ["sites", "add", site(0).domain, "--type", "shopify", "--yes"],
+  ["orgs", "use", orgId],
+  ["sites", "use", "id0"],
+])("invalidates selections after %s %s", async (...argv) => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  expect(await h.run([...argv, "--json"])).toBe(0);
+  const before = h.count("list_sites");
+  expect(await h.run(status)).toBe(0);
+  expect(h.count("list_sites")).toBe(before + 1);
+});
+
+it("refreshes on a miss, explicit list or revoked access and isolates organizations", async () => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  h.state.sites.push(site(1));
+  expect(await h.run([...status, "--site", "id1"])).toBe(0);
+  expect(await h.run(["sites", "list"])).toBe(0);
+  expect(h.count("list_sites")).toBe(3);
+  h.state.fail = 403;
+  expect(await h.run(status)).toBe(4);
+  expect(await h.run(status)).toBe(0);
+  expect(h.count("list_sites")).toBe(4);
+  expect(await h.run([...status, "--org", other, "--site", "id1"])).toBe(0);
+  expect(await h.run([...status, "--org", other])).toBe(2);
+  expect(JSON.parse(h.output.at(-1)!).error.message).toBe(
+    "Your saved website belongs to a different organization.",
+  );
+});
+
+it("drops the session and transport at logout", async () => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  expect(await h.run(["logout"])).toBe(0);
+  expect(h.closeSpy).toHaveBeenCalledTimes(1);
+  expect(await h.run(status)).toBe(3);
+  expect(h.count("get_site_setup")).toBe(1);
+});
+
+it("observes a logout from another process before using a cached token", async () => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  await h.configs.remove();
+  expect(await h.run(status)).toBe(3);
+  expect(h.count("get_site_setup")).toBe(1);
+});
+
+it.each(["expiry", "401"])(
+  "refreshes a cached access token on %s",
+  async (reason) => {
+    const h = await fixture();
+    expect(await h.run(status)).toBe(0);
+    if (reason === "expiry") h.advance(3550000);
+    else h.state.fail = 401;
+    expect(await h.run(status)).toBe(0);
+    expect(await h.run(status)).toBe(0);
+    expect(h.count("refresh")).toBe(1);
+    expect(h.count("initialize")).toBe(2);
+  },
+);
+
+it.each([null, orgId])(
+  "uses the picker list once with default org %s",
+  async (org) => {
+    const h = await fixture(org);
+    expect(await h.once(["sites", "use"])).toBe(0);
+    expect(h.count("get_connection")).toBe(org ? 0 : 1);
+    expect(h.count("list_sites")).toBe(1);
+    expect(h.calls).toHaveLength(org ? 3 : 4);
+  },
+);
+
+it("rejects local input before looking up organizations or sites", async () => {
+  const h = await fixture(null);
+  for (const argv of [
+    ["logs", "list", "--since", "bad date"],
+    ["logs", "stats", "--until", "bad date"],
+    ["key-events", "update"],
+    ["key-events", "update", "--events", ""],
+    ["settings", "update", "--input-stdin"],
+    ["alerts", "update", "--input-stdin"],
+    ["logs", "resend-options", "--log", "a", "--at", "bad"],
+    ["logs", "resend", "--log", "a", "--integration", ""],
+    ["integrations", "connect", "--platform", "ga4", "--pixel", "123"],
+  ])
+    expect(await h.once(argv)).toBe(2);
+  expect(h.calls).toEqual([]);
+});
+
+it("resolves 500 mixed sites in order and sends their IDs", async () => {
+  const h = await fixture();
+  const sites = Array.from({ length: 500 }, (_, i) => site(i));
+  h.state.sites = sites;
+  const wanted = sites.map((s, i) =>
+    i % 2 ? s.websiteId : `HTTPS://WWW.${s.domain}/`,
+  );
+  const expected = sites.map((s) => s.websiteId);
+  expect(
+    await h.once([
+      "key-events",
+      "apply",
+      "--sites",
+      wanted.join(","),
+      "--events",
+      "Purchase",
+      "--yes",
+    ]),
+  ).toBe(0);
+  expect(h.state.applied).toEqual(expected);
+  // Measure only matching, excluding the SDK, disk and test assertions.
+  const samples = Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    const result = matchSiteIds(sites, wanted);
+    const elapsed = performance.now() - start;
+    expect(result).toEqual(expected);
+    return elapsed;
+  });
+  expect(samples.sort((a, b) => a - b)[2]).toBeLessThan(5);
+});
+
+it("prefers an exact ID, then the first matching domain", () => {
+  const sites = [
+    site(0),
+    { ...site(1), domain: site(0).domain },
+    { ...site(2), websiteId: site(0).domain },
+  ];
+  expect(
+    matchSiteIds(sites, [site(0).domain, "www." + site(0).domain]),
+  ).toEqual([site(0).domain, "id0"]);
+  expect(() => matchSiteIds(sites, ["missing"])).toThrow(
+    "No website missing in this organization.",
+  );
+});

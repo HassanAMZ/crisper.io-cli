@@ -656,6 +656,8 @@ export async function integrationsConnect(
       { exit: EXIT.usage },
     );
   if (
+    (flags.integration !== undefined && !flags.integration.trim()) ||
+    (flags.pixel !== undefined && !flags.pixel.trim()) ||
     (!update && !platform && !flags.integration) ||
     (update && !flags.integration) ||
     (flags.tokenStdin && flags.configurationStdin) ||

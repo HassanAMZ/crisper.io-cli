@@ -90,6 +90,7 @@ export async function logsList(
   flags: WindowFlags & FilterFlags & { limit?: string; cursor?: string },
 ) {
   const limit = limitOf(flags.limit, 50);
+  const window = windowArgs(flags);
   const { orgId, site } = await resolveSite(ctx, session, flags);
   const { data } = await callTool(
     session,
@@ -97,7 +98,7 @@ export async function logsList(
     "list_events",
     {
       websiteId: site.websiteId,
-      ...windowArgs(flags),
+      ...window,
       ...filterArgs(flags),
       limit,
       ...(flags.cursor ? { cursor: flags.cursor } : {}),
@@ -508,6 +509,7 @@ export async function logsStats(
         exit: EXIT.usage,
       });
   }
+  const window = windowArgs(flags);
   const { orgId, site } = await resolveSite(ctx, session, flags);
   const { data } = await callTool(
     session,
@@ -515,7 +517,7 @@ export async function logsStats(
     "get_event_stats",
     {
       websiteId: site.websiteId,
-      ...windowArgs(flags),
+      ...window,
       groupBy,
       ...(event ? { event } : {}),
     },
