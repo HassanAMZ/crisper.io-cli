@@ -209,6 +209,19 @@ describe("streaming logs export", () => {
     expect(await readFile(output, "utf8")).toBe(header + csvFirst + csvSecond);
   });
 
+  it("keeps already-streamed rows and removes temp on a raw transport error", async () => {
+    tool
+      .mockResolvedValueOnce(reply({ events: [first], nextCursor: "a" }))
+      .mockRejectedValueOnce(new Error("HTTP 502 Bad Gateway"));
+    await expect(run("ndjson")).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      exit: 1,
+      data: { rows: 1, pages: 1, complete: false, nextCursor: "a" },
+    });
+    expect(await readFile(output, "utf8")).toBe(JSON.stringify(first) + "\n");
+    expect(await readdir(dir)).toEqual(["out"]);
+  });
+
   it("removes the unfinished temp on disk failure even with --force", async () => {
     await writeFile(output, "existing");
     tool

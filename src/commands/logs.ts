@@ -10,7 +10,7 @@ import {
 import { resolve } from "node:path";
 
 import { type Session } from "../auth/session.js";
-import { CliError, EXIT } from "../errors.js";
+import { CliError, EXIT, sanitize } from "../errors.js";
 import { callTool } from "../mcp/client.js";
 import { safeText, shellArg, table } from "../output.js";
 import { record } from "../record.js";
@@ -350,9 +350,9 @@ export async function logsExport(
           await ctx.sleep(wait * 1000);
           continue;
         }
-        // Rows already read are kept on any stop, Ctrl-C included.
-        if (rowCount > 0 && error instanceof CliError) {
-          failure = error;
+        // Rows already read are kept on any stop, Ctrl-C and transport failures included.
+        if (rowCount > 0) {
+          failure = sanitize(error);
           break;
         }
         throw error;
