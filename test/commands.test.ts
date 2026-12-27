@@ -3,7 +3,7 @@ import { symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { saveSession } from "../src/auth/session.js";
 import { ConfigStore, MemoryStore } from "../src/auth/store.js";
@@ -106,8 +106,10 @@ function harness() {
   }) as unknown as typeof fetch;
 
   const prompter: Prompter = {
-    ask: async () => {
+    ask: async (_question, signal) => {
       asked += 1;
+      // Every confirmation must stop on Ctrl-C, so each caller passes it on.
+      if (!signal) throw new Error("ask() was called without the signal");
       return answers.shift() ?? "";
     },
     secret: async () => {
@@ -785,6 +787,43 @@ describe("dns, events, integrations and billing", () => {
     expect(h.calls.find((c) => c.name === "connect_integration")?.args).toEqual(
       { websiteId: "w1", integrationId: "i1" },
     );
+  });
+
+  it("refuses configuration over 24000 characters without parsing it", async () => {
+    const parse = vi.spyOn(JSON, "parse");
+    const connect = async (raw: string) => {
+      parse.mockClear();
+      h.setStdin(raw);
+      const code = await h.run(
+        "--json",
+        "integrations",
+        "connect",
+        "--platform",
+        "ga4",
+        "--configuration-stdin",
+        "--yes",
+      );
+      return { code, parsed: parse.mock.calls.some(([text]) => text === raw) };
+    };
+    const sized = (length: number) => {
+      const empty = JSON.stringify({ measurementId: "" }).length;
+      return JSON.stringify({ measurementId: "x".repeat(length - empty) });
+    };
+    h.tools.connect_integration = () => ({
+      result: { ...site, platform: "ga4", status: "connected" },
+    });
+    try {
+      expect(await connect(sized(24_001))).toEqual({ code: 2, parsed: false });
+      expect(h.json().error).toMatchObject({
+        code: "INVALID_ARGUMENT",
+        message:
+          "Provide a JSON object of provider configuration string fields. Input is never echoed.",
+      });
+      expect(h.calls.some((c) => c.name === "connect_integration")).toBe(false);
+      expect(await connect(sized(24_000))).toEqual({ code: 0, parsed: true });
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("slice2 rejects malformed secret JSON without echo and supports org list discovery", async () => {
@@ -2103,6 +2142,15 @@ describe("0.0.7: parity commands, one MCP session, clearer errors", () => {
     expect(h.calls.at(-1)?.name).toBe("get_integration_setup_link");
   });
 
+  it("accepts a typed yes for a human creating an organization", async () => {
+    h.tools.create_organization = (args) => ({
+      result: { orgId: "org_0000000099", name: args.name, status: "created" },
+    });
+    h.answers.push("yes");
+    expect(await h.run("orgs", "create", "Acme Agency")).toBe(0);
+    expect(h.asked()).toBe(1);
+  });
+
   it("orgs create needs approval, then creates and becomes the default", async () => {
     let created = 0;
     h.tools.create_organization = (args) => {
@@ -3221,6 +3269,22 @@ describe("slice 3 confirmed settings and Logs re-send", () => {
       "--confirmation nonce-A --yes",
     );
     expect([...h.out, ...h.err].join("\n")).not.toContain("PASSWORD_CANARY");
+  });
+  it("accepts a typed yes for a human changing settings", async () => {
+    h.setSecret('{"settings":{"currency":"EUR"}}');
+    h.tools.update_site_settings = (args) => ({
+      result: args.confirmation
+        ? { status: "updated", settings: { currency: "EUR" }, note: "saved" }
+        : {
+            status: "confirmation_required",
+            confirmation: "nonce-B",
+            changes: { currency: "EUR" },
+            note: "Shared impact",
+          },
+    });
+    h.answers.push("yes");
+    expect(await h.run("settings", "update")).toBe(0);
+    expect(h.asked()).toBe(1);
   });
   it("replays exact settings with server nonce and displays secret-free impact", async () => {
     h.setStdin(

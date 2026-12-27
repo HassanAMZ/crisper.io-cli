@@ -12,8 +12,8 @@ import { dropLastChar, readRaw, writeTerminal } from "./raw-input.js";
  * never from a command-line flag, so they stay out of shell history and `ps`.
  */
 export type Prompter = {
-  /** Ask a question and return the trimmed answer. */
-  ask(question: string): Promise<string>;
+  /** Ask a question and return the trimmed answer; `signal` cancels it. */
+  ask(question: string, signal?: AbortSignal): Promise<string>;
   /** Ask without echoing what is typed. */
   secret(question: string): Promise<string>;
   /** Read all of standard input (for `--token-stdin`), until `signal` aborts. */
@@ -118,20 +118,23 @@ export function readStdin(
 }
 
 export const terminal: Prompter = {
-  ask(question) {
+  ask(question, signal) {
+    if (signal?.aborted) return Promise.reject(cancelled());
     const rl = createInterface({
       input: process.stdin,
       output: process.stderr,
     });
     return new Promise((resolve, reject) => {
       let settled = false;
+      // A SIGINT sent from outside never reaches readline, only the signal.
+      const abort = () => rl.close();
+      signal?.addEventListener("abort", abort, { once: true });
       // Ctrl-C or Ctrl-D closes readline without answering: that's a cancel.
       rl.once("close", () => {
+        signal?.removeEventListener("abort", abort);
         if (settled) return;
         settled = true;
-        reject(
-          new CliError("INTERRUPTED", "Cancelled.", { exit: EXIT.interrupted }),
-        );
+        reject(cancelled());
       });
       rl.once("SIGINT", () => rl.close());
       rl.question(question, (answer) => {
@@ -166,12 +169,7 @@ export const terminal: Prompter = {
         // never blocks on an un-drained PTY output buffer.
         release();
         writeTerminal(process.stderr, "\n", disconnected);
-        if (result === null)
-          reject(
-            new CliError("INTERRUPTED", "Cancelled.", {
-              exit: EXIT.interrupted,
-            }),
-          );
+        if (result === null) reject(cancelled());
         else resolve(result.trim());
       };
       const onData = (chunk: string) => {
@@ -208,6 +206,7 @@ export async function confirm(
   yes: boolean,
   question: string,
   protocol: { changes: string[]; argv: string[] },
+  signal?: AbortSignal,
 ): Promise<void> {
   if (yes) return;
   if (!interactive) {
@@ -230,7 +229,10 @@ export async function confirm(
     };
     throw error;
   }
-  const answer = await prompter.ask(`${question} Type yes to continue: `);
+  const answer = await prompter.ask(
+    `${question} Type yes to continue: `,
+    signal,
+  );
   if (answer.toLowerCase() !== "yes")
     throw new CliError("INVALID_ARGUMENT", "Nothing was changed.", {
       exit: EXIT.usage,

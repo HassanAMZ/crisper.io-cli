@@ -750,6 +750,7 @@ export async function integrationsConnect(
     flags.yes,
     "Apply this integration change?",
     { changes, argv: ctx.argv ?? [] },
+    ctx.signal,
   );
   const input: Record<string, unknown> = {
     websiteId: site.websiteId,
@@ -776,13 +777,13 @@ export async function integrationsConnect(
           "Full provider configuration JSON (hidden; see integrations --help): ",
         );
     try {
+      if (raw.length > 24000) throw new Error();
       const parsed: unknown = JSON.parse(raw);
       if (
         !parsed ||
         typeof parsed !== "object" ||
         Array.isArray(parsed) ||
-        Object.values(parsed).some((v) => typeof v !== "string") ||
-        raw.length > 24000
+        Object.values(parsed).some((v) => typeof v !== "string")
       )
         throw new Error();
       input.configuration = parsed;
@@ -823,6 +824,7 @@ export async function integrationsConnect(
       flags.yes,
       "Confirm this shared integration change?",
       { changes: [summary, impact].filter(Boolean), argv: ctx.argv ?? [] },
+      ctx.signal,
     );
     ({ data } = await callTool(
       session,
@@ -954,6 +956,7 @@ export async function billingCancel(
       changes,
       argv: ctx.argv ?? [],
     },
+    ctx.signal,
   );
   const { data } = await callTool(
     session,

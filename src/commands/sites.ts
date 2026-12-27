@@ -566,6 +566,7 @@ export async function sitesAdd(
       changes,
       argv: ctx.argv ?? [],
     },
+    ctx.signal,
   );
   const { data } = await callTool(
     session,
