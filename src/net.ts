@@ -5,11 +5,11 @@ import { abortableSleep } from "./auth/device.js";
  * made), so retrying can't repeat a change. A reset or timeout after
  * connecting is not here: the server may have acted on it.
  */
+const DNS_FAILURES = new Set(["ENOTFOUND", "EAI_AGAIN"]);
+
 const CONNECT_FAILURES = new Set([
   "UND_ERR_CONNECT_TIMEOUT",
   "ECONNREFUSED",
-  "ENOTFOUND",
-  "EAI_AGAIN",
   "ENETUNREACH",
   "EHOSTUNREACH",
   "ETIMEDOUT",
@@ -28,8 +28,11 @@ function failedToConnect(cause: unknown): boolean {
   if (cause instanceof AggregateError)
     return cause.errors.length > 0 && cause.errors.every(failedToConnect);
   const error = cause as NodeJS.ErrnoException | null;
-  if (!error?.code || !CONNECT_FAILURES.has(error.code)) return false;
+  if (!error?.code) return false;
   // Post-connect read/write socket errors must never be retried.
+  if (DNS_FAILURES.has(error.code))
+    return error.syscall === undefined || error.syscall === "getaddrinfo";
+  if (!CONNECT_FAILURES.has(error.code)) return false;
   if (STRICT_CONNECT_SYSCALL.has(error.code))
     return error.syscall === "connect";
   return error.syscall === undefined || error.syscall === "connect";
