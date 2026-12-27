@@ -54,7 +54,7 @@ export async function sitesList(
       if (result.truncated)
         lines.push(
           "",
-          "Only the first 100 websites are listed; see the dashboard for the rest.",
+          `Only the first ${result.sites.length} websites are listed; see the dashboard for the rest.`,
         );
       return lines.join("\n");
     },
@@ -173,7 +173,9 @@ export async function sitesStatus(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const { orgId, site } = await resolveSite(ctx, session, flags, {
+    fastDefault: true,
+  });
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -238,7 +240,9 @@ export async function sitesHealth(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { site } = await resolveSite(ctx, session, flags);
+  const { site } = await resolveSite(ctx, session, flags, {
+    fastDefault: true,
+  });
   const { data } = await callTool(
     session,
     ctx.config.origin,
