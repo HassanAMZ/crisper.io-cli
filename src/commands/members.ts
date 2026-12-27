@@ -67,12 +67,7 @@ function human(request: MembersRequest, data: unknown): string {
         members.length
           ? table([
               ["EMAIL", "NAME", "ROLE", "USER ID"],
-              ...members.map((m) => [
-                safeText(m.email),
-                safeText(m.name),
-                safeText(m.role),
-                safeText(m.userId),
-              ]),
+              ...members.map((m) => [m.email, m.name, m.role, m.userId]),
             ])
           : "No members.",
       );
@@ -83,10 +78,10 @@ function human(request: MembersRequest, data: unknown): string {
           table([
             ["INVITED", "ROLE", "SENT", "INVITATION ID"],
             ...invitations.map((i) => [
-              safeText(i.email),
-              safeText(i.role),
+              i.email,
+              i.role,
               safeText(i.createdAt).slice(0, 10),
-              safeText(i.invitationId),
+              i.invitationId,
             ]),
           ]),
         );

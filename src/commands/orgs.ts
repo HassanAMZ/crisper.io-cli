@@ -135,7 +135,8 @@ export function chooseOrganization(
   current: string | null = null,
 ): Promise<string | null> {
   const names = organizations.map((o) => safeText(o.name) || "(no name)");
-  const width = Math.max(...names.map((n) => n.length));
+  let width = 0;
+  for (const name of names) width = Math.max(width, name.length);
   const choices = organizations.map((o, i) => {
     const sites =
       o.siteCount === null

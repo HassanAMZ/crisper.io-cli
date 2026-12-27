@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { link, open, rename, stat, unlink } from "node:fs/promises";
+import {
+  type FileHandle,
+  link,
+  open,
+  rename,
+  stat,
+  unlink,
+} from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { type Session } from "../auth/session.js";
@@ -120,18 +127,21 @@ export async function logsList(
                 "PHONE (MASKED)",
                 "IP (MASKED)",
               ],
-              ...events.map((e) => [
-                str(e.time) ?? "",
-                str(e.event) ?? "",
-                str(e.client) ?? "",
-                str(e.status) ?? "",
-                [str(e.source), str(e.medium)].filter(Boolean).join(" / "),
-                money(e),
-                str(e.visitor) ?? "",
-                str(record(e.contact).email) ?? "",
-                str(record(e.contact).phone) ?? "",
-                str(record(e.contact).ip) ?? "",
-              ]),
+              ...events.map((e) => {
+                const contact = record(e.contact);
+                return [
+                  str(e.time) ?? "",
+                  str(e.event) ?? "",
+                  str(e.client) ?? "",
+                  str(e.status) ?? "",
+                  [str(e.source), str(e.medium)].filter(Boolean).join(" / "),
+                  money(e),
+                  str(e.visitor) ?? "",
+                  str(contact.email) ?? "",
+                  str(contact.phone) ?? "",
+                  str(contact.ip) ?? "",
+                ];
+              }),
             ])
           : `No requests on ${safeText(site.domain)} in this window.`,
       ];
@@ -174,10 +184,84 @@ export function csvCell(value: unknown): string {
   if (typeof value === "number" && Number.isFinite(value))
     return `"${String(value)}"`;
   const text = value == null ? "" : String(value);
+  if (!text) return '""';
+  // Printable ASCII other than a formula prefix needs only quote escaping.
+  const first = text.charCodeAt(0);
+  if (
+    first > 0x20 &&
+    first < 0x7f &&
+    !"=+-@".includes(text[0]!) &&
+    !text.includes('"')
+  )
+    return `"${text}"`;
   const safe = /^([\t\r]|[\s\u0000-\u001f]*[=+\-@])/u.test(text)
     ? `'${text}`
     : text;
   return `"${safe.replaceAll('"', '""')}"`;
+}
+
+// Keep the order in sync with CSV_COLUMNS.
+function csvRow(r: Record<string, unknown>) {
+  const contact = record(r.contact);
+  return [
+    csvCell(r.time),
+    csvCell(r.event),
+    csvCell(r.client),
+    csvCell(r.status),
+    csvCell(r.path),
+    csvCell(r.source),
+    csvCell(r.medium),
+    csvCell(r.value),
+    csvCell(r.currency),
+    csvCell(r.visitor),
+    csvCell(r.logId),
+    csvCell(contact.email),
+    csvCell(contact.phone),
+    csvCell(contact.ip),
+  ].join(",");
+}
+
+async function openTemp(file: string) {
+  for (let attempt = 1; ; attempt++) {
+    const name = `${file}.${randomUUID()}.tmp`;
+    try {
+      return { name, handle: await open(name, "wx", 0o600) };
+    } catch (error) {
+      // Never follow or remove an existing file, even a symlink.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 3)
+        throw error;
+    }
+  }
+}
+
+async function writeChunk(handle: FileHandle, chunk: string) {
+  // A short write can end in the middle of a UTF-8 character.
+  const bytes = Buffer.from(chunk);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, offset);
+    if (!bytesWritten) throw new Error("Could not write the export file.");
+    offset += bytesWritten;
+  }
+}
+
+async function publish(temp: string, file: string, force: boolean) {
+  // Without --force a file that appeared meanwhile is kept (link fails on it).
+  try {
+    if (force) await rename(temp, file);
+    else await link(temp, file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+      throw new CliError(
+        "INVALID_ARGUMENT",
+        `${safeText(file)} appeared while exporting; it was kept.`,
+        {
+          exit: EXIT.usage,
+          next: "Choose another --output, or add --force to replace it.",
+        },
+      );
+    throw error;
+  }
 }
 
 const MAX_RATE_WAITS = 5;
@@ -225,7 +309,9 @@ export async function logsExport(
     );
   const base = { ...windowArgs(flags), ...filterArgs(flags) };
   const { orgId, site } = await resolveSite(ctx, session, flags);
-  const rows: Record<string, unknown>[] = [];
+  const header = format === "csv" ? CSV_COLUMNS.join(",") + "\n" : "";
+  let temp: Awaited<ReturnType<typeof openTemp>> | undefined;
+  let rowCount = 0;
   // --cursor resumes an export that stopped at --max-pages.
   let cursor: string | null = flags.cursor ?? null;
   let pages = 0;
@@ -234,25 +320,59 @@ export async function logsExport(
   // An error after some pages ends the export with what it has, so the rows
   // already read are kept and the export can resume from the last cursor.
   let failure: CliError | null = null;
-  while (!ctx.signal.aborted) {
-    const sent = cursor;
-    try {
-      const { data } = await callTool(
-        session,
-        ctx.config.origin,
-        "list_events",
-        {
-          websiteId: site.websiteId,
-          ...base,
-          limit: 100,
-          ...(cursor ? { cursor } : {}),
-        },
-        ctx.fetcher,
-        { signal: ctx.signal },
-      );
-      const d = record(data);
-      const events = Array.isArray(d.events) ? d.events.map(record) : [];
-      rows.push(...events);
+  try {
+    while (!ctx.signal.aborted) {
+      const sent = cursor;
+      let result;
+      try {
+        result = await callTool(
+          session,
+          ctx.config.origin,
+          "list_events",
+          {
+            websiteId: site.websiteId,
+            ...base,
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+          },
+          ctx.fetcher,
+          { signal: ctx.signal },
+        );
+      } catch (error) {
+        if (
+          error instanceof CliError &&
+          error.code === "RATE_LIMITED" &&
+          rateWaits < MAX_RATE_WAITS
+        ) {
+          rateWaits += 1;
+          const wait = error.retryAfterSeconds ?? 60;
+          ctx.writer.err(`Rate limited; waiting ${wait} seconds…`);
+          await ctx.sleep(wait * 1000);
+          continue;
+        }
+        // Rows already read are kept on any stop, Ctrl-C included.
+        if (rowCount > 0 && error instanceof CliError) {
+          failure = error;
+          break;
+        }
+        throw error;
+      }
+
+      const d = record(result.data);
+      const events = Array.isArray(d.events) ? d.events : [];
+      if (events.length) {
+        const lines = events.map((event) =>
+          format === "csv"
+            ? csvRow(record(event))
+            : JSON.stringify(record(event)),
+        );
+        temp ??= await openTemp(file);
+        await writeChunk(
+          temp.handle,
+          (rowCount ? "" : header) + lines.join("\n") + "\n",
+        );
+        rowCount += events.length;
+      }
       partial ||= d.partial === true;
       const next = str(d.nextCursor);
       pages += 1;
@@ -273,102 +393,39 @@ export async function logsExport(
       // Count consecutive rate limits only: a long export may meet several.
       rateWaits = 0;
       if (!cursor || pages >= maxPages) break;
-      ctx.writer.err(`${rows.length} rows so far…`);
-    } catch (error) {
-      if (
-        error instanceof CliError &&
-        error.code === "RATE_LIMITED" &&
-        rateWaits < MAX_RATE_WAITS
-      ) {
-        rateWaits += 1;
-        const wait = error.retryAfterSeconds ?? 60;
-        ctx.writer.err(`Rate limited; waiting ${wait} seconds…`);
-        await ctx.sleep(wait * 1000);
-        continue;
-      }
-      // Rows already read are kept on any stop, Ctrl-C included.
-      if (rows.length > 0 && error instanceof CliError) {
-        failure = error;
-        break;
-      }
-      throw error;
+      ctx.writer.err(`${rowCount} rows so far…`);
     }
-  }
-  if (ctx.signal.aborted && !failure) {
-    if (rows.length === 0)
-      throw new CliError("INTERRUPTED", "Stopped; no file was written.", {
+    if (ctx.signal.aborted && !failure) {
+      if (rowCount === 0)
+        throw new CliError("INTERRUPTED", "Stopped; no file was written.", {
+          exit: EXIT.interrupted,
+        });
+      failure = new CliError("INTERRUPTED", "Stopped.", {
         exit: EXIT.interrupted,
       });
-    failure = new CliError("INTERRUPTED", "Stopped.", {
-      exit: EXIT.interrupted,
-    });
-  }
-  if (failure && rows.length === 0) throw failure;
-  const body =
-    format === "ndjson"
-      ? rows.map((r) => JSON.stringify(r)).join("\n") +
-        (rows.length ? "\n" : "")
-      : [
-          CSV_COLUMNS.join(","),
-          ...rows.map((r) =>
-            CSV_COLUMNS.map((c) =>
-              csvCell(
-                c.endsWith("Masked") ? record(r.contact)[c.slice(0, -6)] : r[c],
-              ),
-            ).join(","),
-          ),
-        ].join("\n") + "\n";
-  // Written whole, then put in place, so a reader never sees half a file.
-  // Without --force a file that appeared meanwhile is kept (link fails on it).
-  // The temporary name is random and created exclusively ("wx"), so it never
-  // follows or reuses anything already there, such as another user's symlink.
-  let temp = "";
-  for (let attempt = 1; ; attempt++) {
-    const name = `${file}.${randomUUID()}.tmp`;
-    let handle: Awaited<ReturnType<typeof open>>;
-    try {
-      handle = await open(name, "wx", 0o600);
-    } catch (error) {
-      // Something is already there: not ours, never touched. Try a new name.
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 3)
-        throw error;
-      continue;
     }
-    // Ours from here: a failed write (a full disk) removes it.
-    try {
-      await handle.writeFile(body);
-    } catch (error) {
-      await handle.close().catch(() => {});
-      await unlink(name).catch(() => {});
-      throw error;
+    if (failure && rowCount === 0) throw failure;
+
+    // A clean empty export still creates a file. A failed empty one never does.
+    if (!temp) {
+      temp = await openTemp(file);
+      await writeChunk(temp.handle, header);
     }
-    await handle.close();
-    temp = name;
-    break;
-  }
-  try {
-    if (flags.force) await rename(temp, file);
-    else await link(temp, file);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
-      throw new CliError(
-        "INVALID_ARGUMENT",
-        `${safeText(file)} appeared while exporting; it was kept.`,
-        {
-          exit: EXIT.usage,
-          next: "Choose another --output, or add --force to replace it.",
-        },
-      );
-    throw error;
+    await temp.handle.close();
+    await publish(temp.name, file, flags.force);
+    if (flags.force) temp = undefined; // rename consumed the temporary name.
   } finally {
-    await unlink(temp).catch(() => {});
+    if (temp) {
+      if (temp.handle.fd !== -1) await temp.handle.close().catch(() => {});
+      await unlink(temp.name).catch(() => {});
+    }
   }
   const complete = cursor === null && failure === null;
   const resume = `crisper logs export ${queryArgs(orgId, site.domain, flags)} --format ${format} --output <next file> --cursor ${shellArg(cursor)}`;
   const summary = {
     file,
     format,
-    rows: rows.length,
+    rows: rowCount,
     pages,
     partial,
     complete,
@@ -377,7 +434,7 @@ export async function logsExport(
   if (failure) {
     const error = new CliError(
       failure.code,
-      `${failure.message} The ${rows.length} rows read before it are in ${safeText(file)}.`,
+      `${failure.message} The ${rowCount} rows read before it are in ${safeText(file)}.`,
       {
         exit: failure.exit,
         retryable: failure.retryable,
@@ -399,7 +456,7 @@ export async function logsExport(
     context: { orgId, siteId: site.websiteId },
     human: () =>
       [
-        `Wrote ${rows.length} rows from ${safeText(site.domain)} to ${safeText(file)}.`,
+        `Wrote ${rowCount} rows from ${safeText(site.domain)} to ${safeText(file)}.`,
         ...(partial
           ? [
               "Stape returned only part of some busy stretches, so some rows are missing.",

@@ -53,7 +53,12 @@ export function envelope(
 
 // C0 controls (including newline and tab, so one field can't forge a line),
 // DEL and the C1 range (0x80–0x9f), which some terminals also interpret.
-const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+const HAS_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROLS = new RegExp(HAS_CONTROL.source, "g");
+
+function escapeControl(c: string) {
+  return `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`;
+}
 
 /**
  * Terminal output treats every string from the server as data: control
@@ -67,10 +72,7 @@ export function safeText(value: unknown): string {
       : value === null || value === undefined
         ? ""
         : String(value);
-  return text.replace(CONTROLS, (c) => {
-    const hex = c.charCodeAt(0).toString(16).padStart(2, "0");
-    return `\\x${hex}`;
-  });
+  return HAS_CONTROL.test(text) ? text.replace(CONTROLS, escapeControl) : text;
 }
 
 /** A value for a command the user may copy into a shell: plain words as is, anything else single-quoted. */
@@ -110,19 +112,28 @@ export function versionJson(version: string): string {
   );
 }
 
-export function table(rows: string[][]): string {
+export function table(rows: unknown[][]): string {
   if (rows.length === 0) return "";
-  const cells = rows.map((r) => r.map(safeText));
-  const widths = cells[0]!.map((_, i) =>
-    Math.max(...cells.map((r) => (r[i] ?? "").length)),
-  );
+  const widths = new Int32Array(rows[0]!.length);
+  const cells = rows.map((row) => {
+    const clean = new Array<string>(row.length);
+    for (let i = 0; i < row.length; i++) {
+      const cell = safeText(row[i]);
+      clean[i] = cell;
+      if (cell.length > widths[i]!) widths[i] = cell.length;
+    }
+    return clean;
+  });
   return cells
-    .map((r) =>
-      r
-        .map((cell, i) => cell.padEnd(widths[i] ?? 0))
-        .join("  ")
-        .trimEnd(),
-    )
+    .map((row) => {
+      let line = "";
+      for (let i = 0; i < row.length; i++) {
+        if (i) line += "  ";
+        const cell = row[i]!;
+        line += i === row.length - 1 ? cell : cell.padEnd(widths[i] ?? 0);
+      }
+      return line.trimEnd();
+    })
     .join("\n");
 }
 
