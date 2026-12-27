@@ -1,11 +1,13 @@
 import { type Command } from "commander";
 
-import { ConfigStore } from "./auth/store.js";
+import { ConfigStore, KeyringStore, type Profile } from "./auth/store.js";
 import { leafCommands, subcommands } from "./command-tree.js";
-import { createProgram } from "./cli.js";
+import { createProgram, type ProgramDeps } from "./cli.js";
+import { defaultContext, type ShellCache } from "./commands/context.js";
 import { resolveConfig } from "./config.js";
-import { safeText } from "./output.js";
 import { type Suggestion, readLine } from "./line-editor.js";
+import { closeConnections } from "./mcp/client.js";
+import { safeText } from "./output.js";
 import { type Choice, pick } from "./picker.js";
 import { VERSION } from "./version.js";
 
@@ -50,6 +52,10 @@ export function commandOf(line: string): string[] {
  */
 export async function where(configs = new ConfigStore()): Promise<string> {
   const profile = (await configs.read()).profiles[resolveConfig().origin];
+  return locationOf(profile);
+}
+
+function locationOf(profile: Profile | undefined) {
   if (!profile) return "not signed in";
   if (!profile.defaultOrgId) return "no organization chosen";
   return [profile.defaultOrgName, profile.defaultSiteDomain]
@@ -87,7 +93,8 @@ export function plan(program: Command, argv: string[]): Plan {
   if (cmd === program && rest.length > 0) return { kind: "run", argv };
   const children = subcommands(cmd);
   if (children.length > 0) {
-    const width = Math.max(...children.map((c) => c.name().length));
+    let width = 0;
+    for (const child of children) width = Math.max(width, child.name().length);
     return {
       kind: "menu",
       path,
@@ -144,7 +151,45 @@ export function suggestionsFor(program: Command): Suggestion[] {
   return out;
 }
 
+/** One shell runs commands sequentially. Only the parser and per-command
+ * state (options, signal, output and resolved targets) start over each time. */
+export function createShellRunner(
+  deps: Pick<ProgramDeps, "context" | "writer"> = {},
+) {
+  const stores = { configs: new ConfigStore(), secrets: new KeyringStore() };
+  const cache: ShellCache = { sites: new Map(), fetcher: fetch };
+  const context: NonNullable<ProgramDeps["context"]> = (mode, signal) => ({
+    ...(deps.context?.(mode, signal) ?? defaultContext(mode, signal, stores)),
+    shell: cache,
+  });
+  return {
+    where: () => where(stores.configs),
+    run(argv: string[], signal = new AbortController().signal) {
+      return createProgram({
+        ...deps,
+        context,
+        signal,
+        keepConnections: true,
+      }).run(argv);
+    },
+    async close() {
+      delete cache.session;
+      cache.sites.clear();
+      await closeConnections();
+    },
+  };
+}
+
 export async function shell(): Promise<number> {
+  const runner = createShellRunner();
+  try {
+    return await promptLoop(runner);
+  } finally {
+    await runner.close();
+  }
+}
+
+async function promptLoop(runner: ReturnType<typeof createShellRunner>) {
   const err = (text: string) => process.stderr.write(`${text}\n`);
   err(
     `Crisper ${VERSION} · interactive. Type commands without "crisper" in front.`,
@@ -154,17 +199,21 @@ export async function shell(): Promise<number> {
       "Start typing to see matching commands, or press Enter for a menu · exit to leave",
     ),
   );
-  if ((await where()) === "not signed in")
-    err("You're not signed in yet. Type: login");
+  let at: string | undefined = await runner.where();
+  if (at === "not signed in") err("You're not signed in yet. Type: login");
   const history: string[] = [];
-  const suggestions = suggestionsFor(createProgram().program);
+  const program = createProgram().program;
+  const suggestions = suggestionsFor(program);
   let lastWasCtrlC = false;
   let prefill = "";
   for (;;) {
     err("");
-    const at = await where();
+    // Reuse the startup read for the first prompt; re-read on every later prompt
+    // so external target or sign-in changes stay in sync.
+    const promptAt = at ?? (await runner.where());
+    at = undefined;
     const line = await readLine(
-      `crisper${at ? ` (${at})` : ""} › `,
+      `crisper${promptAt ? ` (${promptAt})` : ""} › `,
       suggestions,
       history,
       prefill,
@@ -185,7 +234,6 @@ export async function shell(): Promise<number> {
     if (argv[0] === "help" && argv.length === 1) argv.splice(0, 1, "--help");
 
     // Ask until there's a whole command: menus for groups, the rest typed.
-    const program = createProgram().program;
     let step = argv[0] === "help" ? null : plan(program, argv);
     while (step?.kind === "menu") {
       const chosen = await pick(step.question, step.choices);
@@ -224,7 +272,7 @@ export async function shell(): Promise<number> {
     process.once("SIGHUP", onHup);
     const started = Date.now();
     try {
-      const code = await createProgram({ signal: abort.signal }).run(argv);
+      const code = await runner.run(argv, abort.signal);
       err(
         dim(
           `Finished in ${Date.now() - started} ms${code === 0 ? "" : ` · exit ${code}`}`,

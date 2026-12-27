@@ -28,7 +28,10 @@ async function siteCall(
   args: Record<string, unknown> = {},
   write = false,
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const { orgId, site } = await resolveSite(ctx, session, flags, {
+    // The read-only cancellation preview pins the site for the final write.
+    fresh: write || tool === "cancel_billing",
+  });
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -655,6 +658,12 @@ export async function integrationsConnect(
       "Use a dashboard-supported --platform. See integrations link for setup.",
       { exit: EXIT.usage },
     );
+  for (const key of ["integration", "pixel"] as const) {
+    if (flags[key]?.trim() === "")
+      throw new CliError("INVALID_ARGUMENT", `--${key} cannot be blank.`, {
+        exit: EXIT.usage,
+      });
+  }
   if (
     (!update && !platform && !flags.integration) ||
     (update && !flags.integration) ||
@@ -681,7 +690,7 @@ export async function integrationsConnect(
       "Updates and label changes require full configuration. Attach by ID alone without --label, or use --configuration-stdin.",
       { exit: EXIT.usage },
     );
-  const { site } = await resolveSite(ctx, session, flags);
+  const { site } = await resolveSite(ctx, session, flags, { fresh: true });
   const changes = [
     `${update ? "Update" : "Connect"} ${safeText(platform ?? flags.integration)}${flags.pixel ? ` pixel ${safeText(flags.pixel)}` : ""} on ${safeText(site.domain)}${flags.label ? ` with label ${safeText(flags.label)}` : ""}. Credentials are org-shared: replacing the configuration affects every site using it. Omitted event mappings are removed; omitted GA4 apiSecret is preserved on update.`,
   ];

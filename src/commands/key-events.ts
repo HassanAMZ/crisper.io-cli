@@ -4,6 +4,7 @@ import type { CommandContext } from "./context.js";
 import { KEY_EVENTS_TOOLS } from "./options.js";
 import { approvalFlagsOrThrow, callWithApproval } from "./settings.js";
 import {
+  type Site,
   type TargetFlags,
   listSites,
   normalizeDomain,
@@ -47,10 +48,6 @@ export async function keyEventsCommand(
   const write = tool.startsWith("update_");
   approvalFlagsOrThrow(flags);
   const input: Record<string, unknown> = {};
-  if (ORG_OPERATIONS.includes(operation))
-    input.orgId = await resolveOrg(ctx, session, flags.org);
-  else
-    input.websiteId = (await resolveSite(ctx, session, flags)).site.websiteId;
   if (write) {
     if (!flags.events)
       throw new CliError(
@@ -60,14 +57,20 @@ export async function keyEventsCommand(
       );
     input.keyEvents = list(flags.events);
   }
+  if (ORG_OPERATIONS.includes(operation))
+    input.orgId = await resolveOrg(ctx, session, flags.org);
+  else
+    input.websiteId = (
+      await resolveSite(ctx, session, flags, { fresh: write })
+    ).site.websiteId;
   if (operation === "apply") {
-    if (flags.sites)
-      input.websiteIds = await siteIds(
-        ctx,
-        session,
-        String(input.orgId),
-        list(flags.sites),
-      );
+    if (flags.sites) {
+      // Bulk changes use the current domain assignments.
+      const { sites } = await listSites(ctx, session, String(input.orgId), {
+        fresh: true,
+      });
+      input.websiteIds = matchSiteIds(sites, list(flags.sites));
+    }
     if (flags.newSites) input.includeNewSites = true;
   }
   if (flags.confirmation) input.confirmation = flags.confirmation;
@@ -75,25 +78,23 @@ export async function keyEventsCommand(
 }
 
 /** --sites takes websiteIds or domains, matched only inside the organization. */
-async function siteIds(
-  ctx: CommandContext,
-  session: Session,
-  orgId: string,
-  wanted: string[],
-) {
-  const { sites } = await listSites(ctx, session, orgId);
+export function matchSiteIds(sites: Site[], wanted: string[]) {
+  const byId = new Set<string>();
+  const byDomain = new Map<string, string>();
+  for (const site of sites) {
+    byId.add(site.websiteId);
+    const domain = normalizeDomain(site.domain);
+    if (!byDomain.has(domain)) byDomain.set(domain, site.websiteId);
+  }
   return wanted.map((value) => {
-    const found = sites.find(
-      (site) =>
-        site.websiteId === value ||
-        normalizeDomain(site.domain) === normalizeDomain(value),
-    );
-    if (!found)
+    if (byId.has(value)) return value;
+    const found = byDomain.get(normalizeDomain(value));
+    if (found === undefined)
       throw new CliError(
         "INVALID_ARGUMENT",
         `No website ${value} in this organization.`,
         { exit: EXIT.usage, next: "Run `crisper sites list` to see them." },
       );
-    return found.websiteId;
+    return found;
   });
 }

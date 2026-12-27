@@ -26,36 +26,13 @@ export async function settingsCommand(
   flags: Flags,
   tool: string,
 ) {
-  const { site } = await resolveSite(ctx, session, flags);
-  const write = tool.startsWith("update_") || tool === "resend_event";
-  const input: Record<string, unknown> = { websiteId: site.websiteId };
+  const update = tool.startsWith("update_");
+  const write = update || tool === "resend_event";
+  const input: Record<string, unknown> = {};
   approvalFlagsOrThrow(flags);
   if (flags.confirmation) input.confirmation = flags.confirmation;
-  if (tool.startsWith("update_")) {
-    const raw = flags.inputStdin
-      ? await ctx.prompter.stdin()
-      : await ctx.prompter.secret("Change JSON (hidden; see --help): ");
-    try {
-      if (raw.length > 12000) throw new Error();
-      const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-        throw new Error();
-      const obj = record(parsed);
-      const allowed =
-        tool === "update_site_settings"
-          ? ["settings", "storefrontPassword"]
-          : ["alerts"];
-      if (Object.keys(obj).some((key) => !allowed.includes(key)))
-        throw new Error();
-      Object.assign(input, obj);
-    } catch {
-      throw new CliError(
-        "INVALID_ARGUMENT",
-        "Provide the documented change JSON object. Input is never echoed.",
-        { exit: EXIT.usage },
-      );
-    }
-  }
+  if (update && flags.inputStdin)
+    Object.assign(input, parseChange(await ctx.prompter.stdin(), tool));
   if (tool === "resend_event" || tool === "get_resend_options") {
     if (!flags.log || (tool === "resend_event" && !flags.integration))
       throw new CliError(
@@ -78,7 +55,36 @@ export async function settingsCommand(
     if (flags.outgoing) input.outgoingLogId = flags.outgoing;
     if (flags.collection) input.eventCollection = flags.collection;
   }
+  const { site } = await resolveSite(ctx, session, flags, { fresh: write });
+  input.websiteId = site.websiteId;
+  if (update && !flags.inputStdin) {
+    const raw = await ctx.prompter.secret("Change JSON (hidden; see --help): ");
+    Object.assign(input, parseChange(raw, tool));
+  }
   return callWithApproval(ctx, session, tool, input, flags, write);
+}
+
+function parseChange(raw: string, tool: string) {
+  try {
+    if (raw.length > 12000) throw new Error();
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error();
+    const obj = record(parsed);
+    const allowed =
+      tool === "update_site_settings"
+        ? ["settings", "storefrontPassword"]
+        : ["alerts"];
+    if (Object.keys(obj).some((key) => !allowed.includes(key)))
+      throw new Error();
+    return obj;
+  } catch {
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      "Provide the documented change JSON object. Input is never echoed.",
+      { exit: EXIT.usage },
+    );
+  }
 }
 
 type ApprovalFlags = {

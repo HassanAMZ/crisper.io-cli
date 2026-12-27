@@ -9,6 +9,7 @@ import { SITE_TYPES } from "./options.js";
 import { canChoose } from "./orgs.js";
 import { humanStatus } from "./setup.js";
 import {
+  type Site,
   type TargetFlags,
   chooseSite,
   listSites,
@@ -27,7 +28,7 @@ export async function sitesList(
   flags: TargetFlags,
 ) {
   const orgId = await resolveOrg(ctx, session, flags.org);
-  const result = await listSites(ctx, session, orgId);
+  const result = await listSites(ctx, session, orgId, { fresh: true });
   const current = session.profile.defaultSiteId ?? null;
   const domain = result.sites.find((s) => s.websiteId === current)?.domain;
   if (domain && domain !== session.profile.defaultSiteDomain)
@@ -77,10 +78,13 @@ export async function sitesUse(
   flags: TargetFlags & { site?: string },
 ) {
   requireSiteUnlessChoosing(ctx, flags.site);
-  let picked = flags.site;
-  if (!picked) {
-    const orgId = await resolveOrg(ctx, session, flags.org);
-    const { sites } = await listSites(ctx, session, orgId);
+  let orgId: string;
+  let site: Site;
+  if (flags.site) {
+    ({ orgId, site } = await resolveSite(ctx, session, flags, { fresh: true }));
+  } else {
+    orgId = await resolveOrg(ctx, session, flags.org);
+    const { sites } = await listSites(ctx, session, orgId, { fresh: true });
     if (sites.length === 0)
       throw new CliError(
         "CUSTOMER_ACTION_REQUIRED",
@@ -95,16 +99,14 @@ export async function sitesUse(
       sites,
       session.profile.defaultSiteId ?? null,
     );
-    if (!chosen)
+    const selected = sites.find((s) => s.websiteId === chosen);
+    if (!selected)
       throw new CliError("INTERRUPTED", "Nothing was changed.", {
         exit: EXIT.interrupted,
       });
-    picked = chosen;
+    site = selected;
+    ctx.resolved.siteId = site.websiteId;
   }
-  const { orgId, site } = await resolveSite(ctx, session, {
-    ...flags,
-    site: picked,
-  });
   await session.updateProfile({
     defaultOrgId: orgId,
     // --org may name another organization; its name isn't known here.
