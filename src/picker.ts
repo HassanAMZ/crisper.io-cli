@@ -1,4 +1,5 @@
 import { CliError, EXIT } from "./errors.js";
+import { cut, readRaw } from "./raw-input.js";
 
 /**
  * An arrow-key list on stderr: ↑/↓ move, Enter or Space chooses, typing
@@ -34,14 +35,44 @@ export function keysOf(chunk: string): Key[] {
     } else if (ch === "\r" || ch === "\n" || ch === " ") keys.push("choose");
     else if (ch === "\u0003" || ch === "\u0004") keys.push("cancel");
     else if (ch === "\u007f" || ch === "\b") keys.push("erase");
-    else if (ch >= " ") keys.push({ text: ch });
+    else if (ch > " ") {
+      const last = keys.at(-1);
+      // Typed or pasted text arrives together; keep it as one key.
+      if (typeof last === "object") last.text += ch;
+      else keys.push({ text: ch });
+    }
   }
   return keys;
 }
 
+type Index = { lowered: string[]; lastFilter: string; lastResult: Choice[] };
+
+/** Lowercased labels and the last search, for as long as a list is in use. */
+const indexes = new WeakMap<Choice[], Index>();
+
+/**
+ * The choices matching the filter. One key asks for this more than once and
+ * the arrows never change it, so the last answer is kept. Labels are read
+ * once: pass a new array rather than editing one in place.
+ */
 export function visible(choices: Choice[], filter: string): Choice[] {
-  const f = filter.toLowerCase();
-  return f ? choices.filter((c) => c.label.toLowerCase().includes(f)) : choices;
+  if (!filter) return choices;
+  let index = indexes.get(choices);
+  if (index?.lowered.length !== choices.length) {
+    index = {
+      lowered: choices.map((c) => c.label.toLowerCase()),
+      lastFilter: "",
+      lastResult: choices,
+    };
+    indexes.set(choices, index);
+  }
+  const { lowered, lastFilter } = index;
+  if (filter !== lastFilter) {
+    const f = filter.toLowerCase();
+    index.lastResult = choices.filter((_, i) => lowered[i]!.includes(f));
+    index.lastFilter = filter;
+  }
+  return index.lastResult;
 }
 
 /** Apply one key. `done` is the chosen value, or null when skipped. */
@@ -50,15 +81,15 @@ export function step(
   key: Key,
   choices: Choice[],
 ): { state: PickerState; done?: string | null } {
-  const shown = visible(choices, state.filter);
   if (key === "up" || key === "down") {
+    const shown = visible(choices, state.filter);
     if (shown.length === 0) return { state };
     const delta = key === "up" ? -1 : 1;
     const cursor = (state.cursor + delta + shown.length) % shown.length;
     return { state: { ...state, cursor } };
   }
   if (key === "choose") {
-    const choice = shown[state.cursor];
+    const choice = visible(choices, state.filter)[state.cursor];
     return choice ? { state, done: choice.value } : { state };
   }
   if (key === "skip" || key === "cancel") return { state, done: null };
@@ -92,7 +123,7 @@ export function frame(
       ? [`  ${first + 1}–${first + rows.length} of ${shown.length}`]
       : []),
   ];
-  return lines.map((line) => [...line].slice(0, columns - 1).join(""));
+  return lines.map((line) => cut(line, columns - 1));
 }
 
 /**
@@ -114,14 +145,12 @@ export function pick(
   return new Promise((resolve) => {
     let state: PickerState = { cursor: 0, filter: "" };
     let drawn = 0;
-    const clear = () => {
-      if (drawn > 1) output.write(`\u001b[${drawn - 1}A`);
-      output.write("\r\u001b[J");
-    };
-    const draw = () => {
-      clear();
+    // Each frame is one write, so the terminal never shows a half-drawn one.
+    const cleared = () =>
+      `${drawn > 1 ? `\u001b[${drawn - 1}A` : ""}\r\u001b[J`;
+    const draw = (before = "") => {
       const lines = frame(question, state, choices, output.columns || 80);
-      output.write(lines.join("\n"));
+      output.write(before + cleared() + lines.join("\n"));
       drawn = lines.length;
     };
     const onData = (chunk: string) => {
@@ -133,18 +162,11 @@ export function pick(
       draw();
     };
     const finish = (value: string | null) => {
-      clear();
-      output.write("\u001b[?25h");
-      input.removeListener("data", onData);
-      input.setRawMode(false);
-      input.pause();
+      output.write(`${cleared()}\u001b[?25h`);
+      release();
       resolve(value);
     };
-    output.write("\u001b[?25l");
-    input.setRawMode(true);
-    input.setEncoding("utf8");
-    input.resume();
-    input.on("data", onData);
-    draw();
+    const release = readRaw(input, onData, () => finish(null));
+    draw("\u001b[?25l");
   });
 }

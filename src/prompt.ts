@@ -4,6 +4,7 @@ import { CliError, EXIT } from "./errors.js";
 import { viaRunner } from "./invocation.js";
 import { shellArg } from "./output.js";
 import { type Choice, pick } from "./picker.js";
+import { readRaw } from "./raw-input.js";
 
 /**
  * Reading from the person at the terminal. Secrets are read with echo off and
@@ -19,6 +20,12 @@ export type Prompter = {
   /** Choose one from a list with the arrow keys; null when skipped. */
   choose(question: string, choices: Choice[]): Promise<string | null>;
 };
+
+/** What arrows, function keys and paste markers send: ESC [ … or ESC O …. */
+const ESCAPES = /\u001b(?:\[\[?[0-?]*[ -/]*[@-~]?|O[0-9;]*[A-Za-z]?)/g;
+/** One cut off by the end of a chunk; the rest follows at once. */
+const PARTIAL_ESCAPE = /\u001b(?:\[\[?[0-?]*[ -/]*|O[0-9;]*)?$/;
+const PARTIAL_MS = 100;
 
 export const terminal: Prompter = {
   ask(question) {
@@ -61,14 +68,11 @@ export const terminal: Prompter = {
         return;
       }
       process.stderr.write(question);
-      input.setRawMode(true);
-      input.resume();
-      input.setEncoding("utf8");
       let value = "";
+      let partial = "";
+      let partialAt = 0;
       const done = (result: string | null) => {
-        input.setRawMode(false);
-        input.pause();
-        input.removeListener("data", onData);
+        release();
         process.stderr.write("\n");
         if (result === null)
           reject(
@@ -79,7 +83,13 @@ export const terminal: Prompter = {
         else resolve(result.trim());
       };
       const onData = (chunk: string) => {
-        for (const ch of chunk) {
+        // A lone Esc keypress is not the start of what's typed after it.
+        let text =
+          Date.now() - partialAt < PARTIAL_MS ? partial + chunk : chunk;
+        partial = PARTIAL_ESCAPE.exec(text)?.[0] ?? "";
+        partialAt = Date.now();
+        text = text.slice(0, text.length - partial.length);
+        for (const ch of text.replace(ESCAPES, "")) {
           if (ch === "\r" || ch === "\n") return done(value);
           // Ctrl-C or Ctrl-D cancels.
           if (ch === "\u0003" || ch === "\u0004") return done(null);
@@ -87,7 +97,7 @@ export const terminal: Prompter = {
           else if (ch >= " ") value += ch;
         }
       };
-      input.on("data", onData);
+      const release = readRaw(input, onData, () => done(null));
     });
   },
   async stdin() {

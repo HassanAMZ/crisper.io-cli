@@ -52,6 +52,64 @@ describe("suggestions while typing", () => {
     expect(suggest("", all)).toEqual([]);
   });
 
+  it("answers as the plain definition does, for every command and description", () => {
+    /** The rule written out, one pass per kind of match. */
+    const expected = (text: string) => {
+      const typed = text.trimStart().toLowerCase().replace(/\s+/g, " ");
+      const word = typed.trim();
+      if (!typed || all.some((s) => typed.startsWith(`${s.command} `)))
+        return [];
+      const starts = all.filter((s) => s.command.startsWith(typed));
+      const contains = all.filter(
+        (s) =>
+          !starts.includes(s) && word.length >= 2 && s.command.includes(word),
+      );
+      const described = all.filter(
+        (s) =>
+          !starts.includes(s) &&
+          !contains.includes(s) &&
+          word.length >= 3 &&
+          s.description.toLowerCase().includes(word),
+      );
+      const found = [...starts, ...contains, ...described];
+      return found.length === 1 && found[0]!.command === word ? [] : found;
+    };
+    const texts = new Set(["  DNS   re", "s ", "in ", "x".repeat(10_240)]);
+    for (const s of all)
+      for (const from of [s.command, s.description]) {
+        for (let n = 1; n <= from.length; n++) texts.add(from.slice(0, n));
+        for (const word of from.split(" ")) texts.add(word.toUpperCase());
+        texts.add(` ${from} `).add(`${from} x`);
+      }
+    // Counted here: an assertion for each of thousands of texts is slow.
+    const wrong = [...texts].filter((text) => {
+      const got = suggest(text, all);
+      const want = expected(text);
+      return got.length !== want.length || got.some((s, i) => s !== want[i]);
+    });
+    expect(wrong).toEqual([]);
+  });
+
+  it("reads each description once, and nothing at all while typing", () => {
+    let reads = 0;
+    const list = all.map((s) => ({
+      ...s,
+      get description() {
+        reads++;
+        return s.description;
+      },
+    }));
+    let state = fresh;
+    for (const ch of "conversion events")
+      state = edit(state, { text: ch }, list, []).state;
+    expect(reads).toBe(0);
+    for (let n = 1; n <= state.text.length; n++)
+      suggest(state.text.slice(0, n), list);
+    expect(reads).toBe(list.length);
+    // The key and its redraw share one answer.
+    expect(suggest("events", list)).toBe(suggest("events", list));
+  });
+
   it("↓ then Enter runs the chosen suggestion; Tab fills it in", () => {
     expect(type("dns\u001b[B\r").submitted).toBe("dns check");
     expect(type("dns\r").submitted).toBe("dns records");
