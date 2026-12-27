@@ -281,12 +281,12 @@ export async function sitesHealth(
 }
 
 export const HEALTH_ALL_CONCURRENCY = 5;
+const MAX_CONSECUTIVE_RATE_LIMITS = 3;
 
 const STOP_HEALTH_ALL = new Set([
   "AUTH_REQUIRED",
   "AUTH_EXPIRED",
   "CAPABILITY_UNAVAILABLE",
-  "RATE_LIMITED",
   "INTERRUPTED",
 ]);
 
@@ -335,12 +335,28 @@ function healthTable(rows: HealthRow[], truncated: boolean, failed: number) {
   return lines.join("\n");
 }
 
+function sleepUntilOrAbort(
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    sleep(ms, signal).then(done, done);
+  });
+}
+
 export async function sitesHealthAll(
   ctx: CommandContext,
   session: Session,
   flags: TargetFlags,
 ) {
-  // The first request opens the transport and binds its fetches to this signal.
+  // A fatal batch error or Ctrl-C cancels the remaining requests and waits.
   const stop = new AbortController();
   const signal = AbortSignal.any([ctx.signal, stop.signal]);
   const batch = { ...ctx, signal };
@@ -348,14 +364,51 @@ export async function sitesHealthAll(
   const { sites, truncated } = await listSites(batch, session, orgId, {
     allPages: true,
   });
-  const results: HealthRow[] = [];
+  const results: Array<HealthRow | undefined> = Array.from({
+    length: sites.length,
+  });
+  const retryQueue: number[] = [];
   let next = 0;
+  let completed = 0;
   let failed = 0;
+  let firstError: CliError | null = null;
+  let pause: Promise<void> | null = null;
+  let rateLimitEpoch = 0;
+  let completedSinceWait = 0;
+  let consecutiveRateLimits = 0;
+
+  const partialPayload = () => {
+    const finished = results.filter((row): row is HealthRow => row !== undefined);
+    return {
+      orgId,
+      truncated,
+      sites: finished,
+      summary: { total: sites.length, checked: completed - failed, failed },
+    };
+  };
+
+  const attachPartial = (err: CliError) => {
+    if (completed > 0) err.data = partialPayload();
+    return err;
+  };
+
+  const takeNext = () => {
+    if (retryQueue.length) return retryQueue.shift()!;
+    if (next < sites.length) return next++;
+    return undefined;
+  };
+
   async function worker() {
-    while (!signal.aborted && next < sites.length) {
-      const index = next++;
+    while (!signal.aborted) {
+      if (pause) {
+        await pause;
+        continue;
+      }
+      const index = takeNext();
+      if (index === undefined) return;
       const { websiteId, domain, siteType } = sites[index]!;
       const site = { websiteId, domain, siteType };
+      const epoch = rateLimitEpoch;
       try {
         const { data } = await callToolNow(
           session,
@@ -367,14 +420,48 @@ export async function sitesHealthAll(
         );
         const { status, conversions } = record(data);
         results[index] = { ...site, status, conversions, data };
+        completed++;
+        completedSinceWait++;
       } catch (error) {
         if (signal.aborted) return;
         const err = sanitize(error);
+        if (err.code === "RATE_LIMITED") {
+          retryQueue.unshift(index);
+          // Only one pause per rate-limit window; an in-flight 429 from before
+          // a completed wait just retries immediately in the fresh window.
+          if (!pause && epoch === rateLimitEpoch) {
+            rateLimitEpoch++;
+            if (completedSinceWait > 0) {
+              completedSinceWait = 0;
+              consecutiveRateLimits = 1;
+            } else {
+              consecutiveRateLimits++;
+            }
+            if (consecutiveRateLimits > MAX_CONSECUTIVE_RATE_LIMITS) {
+              stop.abort(attachPartial(err));
+              return;
+            }
+            const waitSec = err.retryAfterSeconds ?? 60;
+            ctx.writer.err(
+              `Rate limited. Waiting ${waitSec}s before checking the remaining sites…`,
+            );
+            pause = sleepUntilOrAbort(ctx.sleep, waitSec * 1_000, signal).finally(
+              () => {
+                pause = null;
+              },
+            );
+          }
+          if (pause) await pause;
+          continue;
+        }
         if (STOP_HEALTH_ALL.has(err.code)) {
-          stop.abort(err);
+          stop.abort(attachPartial(err));
           return;
         }
         failed++;
+        completed++;
+        completedSinceWait++;
+        firstError ??= err;
         results[index] = {
           ...site,
           error: { code: err.code, message: err.message },
@@ -393,16 +480,28 @@ export async function sitesHealthAll(
       stop.signal.throwIfAborted();
     });
 
+  const finished = results.filter((row): row is HealthRow => row !== undefined);
   const total = sites.length;
+  const payload = {
+    orgId,
+    truncated,
+    sites: finished,
+    summary: { total, checked: total - failed, failed },
+  };
+  const failure = firstError as CliError | null;
+  if (total > 0 && failed === total && failure) {
+    const err = new CliError(failure.code, failure.message, {
+      exit: failure.exit,
+      retryable: failure.retryable,
+      ...(failure.next ? { next: failure.next } : {}),
+    });
+    err.data = payload;
+    throw err;
+  }
   return {
-    data: {
-      orgId,
-      truncated,
-      sites: results,
-      summary: { total, checked: total - failed, failed },
-    },
+    data: payload,
     context: { orgId },
-    human: () => healthTable(results, truncated, failed),
+    human: () => healthTable(finished, truncated, failed),
   };
 }
 

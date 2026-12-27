@@ -33,7 +33,7 @@ type Reply =
   | { error: string }
   | ReturnType<typeof healthy>;
 
-// Real SDK, HTTP and session refresh. Only the issuer and keychain are fakes.
+// Real MCP client, HTTP and session refresh. Only the issuer and keychain are fakes.
 async function fixture(
   list: (cursor?: string) => {
     sites: ReturnType<typeof websites>;
@@ -41,6 +41,9 @@ async function fixture(
     nextCursor?: string;
   },
   health: (id: string, auth: string) => Reply | Promise<Reply> = healthy,
+  {
+    sleep,
+  }: { sleep?: (ms: number, signal?: AbortSignal) => Promise<void> } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "crisper-health-"));
   const controller = new AbortController();
@@ -122,24 +125,35 @@ async function fixture(
 
   async function run(...args: string[]) {
     const out: string[] = [];
-    const writer = { out: (s: string) => out.push(s), err: () => {} };
+    const err: string[] = [];
+    const writer = {
+      out: (s: string) => out.push(s),
+      err: (s: string) => err.push(s),
+    };
     const program = createProgram({
       writer,
       signal: controller.signal,
-      context: (mode, signal) => ({
-        ...defaultContext(mode, signal),
-        writer,
-        config,
-        configs,
-        secrets,
-        fetcher: async (url, init) => {
-          if (String(url) === tokenEndpoint) {
-            stats.refreshes++;
-            return Response.json({ access_token: "second", expires_in: 3600 });
-          }
-          return fetch(url, init);
-        },
-      }),
+      context: (mode, signal) => {
+        const base = defaultContext(mode, signal);
+        return {
+          ...base,
+          writer,
+          config,
+          configs,
+          secrets,
+          ...(sleep ? { sleep } : {}),
+          fetcher: async (url, init) => {
+            if (String(url) === tokenEndpoint) {
+              stats.refreshes++;
+              return Response.json({
+                access_token: "second",
+                expires_in: 3600,
+              });
+            }
+            return fetch(url, init);
+          },
+        };
+      },
     });
     const exit = await program.run([
       "sites",
@@ -151,6 +165,7 @@ async function fixture(
     expect(out).toHaveLength(1);
     return {
       exit,
+      err,
       text: out[0]!,
       json: args.includes("--json") ? JSON.parse(out[0]!) : null,
     };
@@ -332,7 +347,6 @@ it("refreshes once even when another 401 arrives after the retry", async () => {
 });
 
 it.each([
-  [429, 5, "RATE_LIMITED"],
   [503, 7, "CAPABILITY_UNAVAILABLE"],
   [401, 3, "AUTH_EXPIRED"],
 ] as const)("stops the batch on HTTP %i", async (http, code, error) => {
@@ -349,6 +363,121 @@ it.each([
   expect(json.error.code).toBe(error);
   if (http !== 401) expect(json.error.retryAfterSeconds).toBe(37);
   expect(new Set(h.ids).size).toBeLessThanOrEqual(5);
+});
+
+it("pauses and resumes through a 60-call-per-minute rate limit for 75 sites", async () => {
+  let windowCalls = 0;
+  const waits: number[] = [];
+  const h = await fixture(
+    () => {
+      windowCalls++;
+      return { sites: websites(75) };
+    },
+    (id) => {
+      if (windowCalls >= 60) return { http: 429, retry: 60 };
+      windowCalls++;
+      return healthy(id);
+    },
+    {
+      sleep: async (ms) => {
+        waits.push(ms);
+        // Window resets once the server's Retry-After passes.
+        windowCalls = 0;
+      },
+    },
+  );
+  const { exit, json, err } = await h.all();
+  expect(exit).toBe(0);
+  expect(waits).toEqual([60_000]);
+  expect(err.some((line) => line.includes("Waiting 60s"))).toBe(true);
+  expect(json.data.summary).toEqual({ total: 75, checked: 75, failed: 0 });
+  expect(json.data.sites).toHaveLength(75);
+  expect(json.data.sites[74]).toMatchObject(websites(1, 74)[0]!);
+});
+
+it("stops with exit 5 and keeps completed rows when rate limits persist", async () => {
+  let done = 0;
+  const waits: number[] = [];
+  const h = await fixture(
+    () => ({ sites: websites(10) }),
+    (id) => {
+      if (done < 3) {
+        done++;
+        return healthy(id);
+      }
+      return { http: 429, retry: 37 };
+    },
+    {
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+    },
+  );
+  const { exit, json } = await h.all();
+  expect(exit).toBe(5);
+  expect(json.error.code).toBe("RATE_LIMITED");
+  expect(json.error.retryAfterSeconds).toBe(37);
+  expect(waits).toEqual([37_000, 37_000, 37_000]);
+  expect(json.data.summary).toEqual({ total: 10, checked: 3, failed: 0 });
+  expect(json.data.sites).toHaveLength(3);
+});
+
+it("interrupts cleanly during a rate-limit wait on Ctrl-C", async () => {
+  const h = await fixture(
+    () => ({ sites: websites(10) }),
+    () => ({ http: 429, retry: 60 }),
+  );
+  setTimeout(() => h.controller.abort(), 30);
+  const started = performance.now();
+  const { exit, json } = await h.all();
+  expect(exit).toBe(130);
+  expect(json.error.code).toBe("INTERRUPTED");
+  expect(performance.now() - started).toBeLessThan(1_000);
+});
+
+it("exits non-zero when every check in a non-empty organization fails", async () => {
+  const h = await fixture(
+    () => ({ sites: websites(5) }),
+    () => ({ http: 500 }),
+  );
+  const { exit, json } = await h.all();
+  expect(exit).toBe(1);
+  expect(json.error.code).toBe("SERVER_ERROR");
+  expect(json.data.summary).toEqual({ total: 5, checked: 0, failed: 5 });
+  expect(json.data.sites).toHaveLength(5);
+});
+
+it("deduplicates websites repeated across pages and leaks no abort listeners", async () => {
+  const h = await fixture((cursor) =>
+    cursor
+      ? {
+          sites: [...websites(2, 0), ...websites(58, 2)],
+          truncated: false,
+        }
+      : { sites: websites(2, 0), truncated: true, nextCursor: "p2" },
+  );
+  const add = h.controller.signal.addEventListener.bind(h.controller.signal);
+  const remove = h.controller.signal.removeEventListener.bind(
+    h.controller.signal,
+  );
+  let activeListeners = 0;
+  h.controller.signal.addEventListener = ((
+    ...args: Parameters<typeof add>
+  ) => {
+    activeListeners++;
+    return add(...args);
+  }) as typeof add;
+  h.controller.signal.removeEventListener = ((
+    ...args: Parameters<typeof remove>
+  ) => {
+    activeListeners--;
+    return remove(...args);
+  }) as typeof remove;
+  const { exit, json } = await h.all();
+  expect(exit).toBe(0);
+  expect(json.data.summary).toEqual({ total: 60, checked: 60, failed: 0 });
+  expect(h.ids).toHaveLength(60);
+  expect(activeListeners).toBeLessThanOrEqual(2);
 });
 
 it("stops starting checks on Ctrl-C", async () => {

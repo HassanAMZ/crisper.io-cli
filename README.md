@@ -107,11 +107,14 @@ Add `--json` before the command for a single machine-readable envelope: `schemaV
 
 Use `crisper sites health --all` to check the selected organization, or pass
 `--org <orgId>` to choose another. Omit `--site`. Up to five checks run at once.
-With `--json`, `data.sites` follows the website list order. A completed batch
-exits 0 even if individual checks failed. Inspect `data.summary.checked` for
-successes, `data.summary.failed` and each failed site's `error` for failures,
-and `data.truncated` for an incomplete list. Rate limits stop the batch with
-exit 5 and `error.retryAfterSeconds`.
+On rate limits (60 calls/minute per user), the command pauses for the server's
+`Retry-After` window and resumes the remaining sites so large organizations can
+finish. With `--json`, `data.sites` follows the website list order. A batch with
+at least one healthy check exits 0 even if some individual checks failed; if
+every check fails it exits non-zero with the rows in `data`. Inspect
+`data.summary.checked`, `data.summary.failed`, each failed site's `error`, and
+`data.truncated` for an incomplete list. Persistent rate limits stop with exit 5,
+`error.retryAfterSeconds`, and any completed rows in `data`.
 
 ## How it keeps you safe
 

@@ -49,6 +49,8 @@ export async function resolveOrg(
   });
 }
 
+export const MAX_SITE_PAGES = 50;
+
 export async function listSites(
   ctx: CommandContext,
   session: Session,
@@ -60,25 +62,30 @@ export async function listSites(
   const cached = cache?.get(orgId);
   if (cached) return cached;
   const sites: Site[] = [];
-  const seen = new Set<string>();
+  const seenSites = new Set<string>();
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 1; ; page++) {
     const result = await listSitesPage(ctx, session, orgId, cursor);
-    sites.push(...result.sites);
+    for (const site of result.sites) {
+      if (seenSites.has(site.websiteId)) continue;
+      seenSites.add(site.websiteId);
+      sites.push(site);
+    }
     const { truncated, nextCursor } = result;
     if (
       !allPages ||
       !truncated ||
-      page >= 50 ||
+      page >= MAX_SITE_PAGES ||
       typeof nextCursor !== "string" ||
       !nextCursor ||
-      seen.has(nextCursor)
+      seenCursors.has(nextCursor)
     ) {
       const list = { orgId, sites, truncated };
       cache?.set(orgId, list);
       return list;
     }
-    seen.add(nextCursor);
+    seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
 }

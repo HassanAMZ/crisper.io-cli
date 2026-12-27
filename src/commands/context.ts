@@ -40,8 +40,8 @@ export type CommandContext = {
   signal: AbortSignal;
   now: () => number;
   prompter: Prompter;
-  /** Waits between polls (events verify); replaceable so tests don't sleep. */
-  sleep: (ms: number) => Promise<void>;
+  /** Waits between polls or rate-limit windows; replaceable so tests don't sleep. */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** The org and site this command resolved, reported in success and failure envelopes. */
   resolved: { orgId?: string; siteId?: string };
 };
@@ -68,7 +68,7 @@ export function defaultContext(
     signal,
     now: Date.now,
     prompter: terminal,
-    sleep: (ms) => abortableSleep(ms, signal),
+    sleep: (ms, waitSignal) => abortableSleep(ms, waitSignal ?? signal),
     resolved: {},
   };
 }
