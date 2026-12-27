@@ -125,16 +125,13 @@ export async function eventsGuide(
           "",
         );
       } else if (data.status === "all" || data.status === "no_match") {
-        const events = Array.isArray(data.events)
-          ? data.events.map(record)
-          : [];
-        lines.push(
-          "Events Crisper forwards:",
-          ...events.map(
-            (e) => `  ${safeText(e.event)}  →  Meta ${safeText(e.metaEvent)}`,
-          ),
-          "",
-        );
+        const events = Array.isArray(data.events) ? data.events : [];
+        lines.push("Events Crisper forwards:");
+        for (const event of events) {
+          const e = record(event);
+          lines.push(`  ${safeText(e.event)}  →  Meta ${safeText(e.metaEvent)}`);
+        }
+        lines.push("");
       }
       lines.push(safeText(data.note));
       if (flags.full) lines.push("", safeScript(String(data.guide ?? "")));

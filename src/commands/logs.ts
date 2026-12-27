@@ -314,6 +314,7 @@ export async function logsExport(
   let rowCount = 0;
   // --cursor resumes an export that stopped at --max-pages.
   let cursor: string | null = flags.cursor ?? null;
+  const seenCursors = new Set<string>(cursor ? [cursor] : []);
   let pages = 0;
   let partial = false;
   let rateWaits = 0;
@@ -322,7 +323,6 @@ export async function logsExport(
   let failure: CliError | null = null;
   try {
     while (!ctx.signal.aborted) {
-      const sent = cursor;
       let result;
       try {
         result = await callTool(
@@ -376,19 +376,23 @@ export async function logsExport(
       partial ||= d.partial === true;
       const next = str(d.nextCursor);
       pages += 1;
-      if (events.length === 0 && next !== null && next === sent) {
-        // No rows and the same cursor: asking again would go nowhere.
+      if (next !== null && seenCursors.has(next)) {
         failure = new CliError(
           "SERVER_ERROR",
-          "Crisper returned the same page again without rows.",
+          events.length === 0 && next === cursor
+            ? "Crisper returned the same page again without rows."
+            : "Crisper returned the same cursor again.",
           {
             exit: EXIT.failure,
             retryable: true,
             next: "Try again in a few minutes, or use a shorter window or a filter.",
           },
         );
+        // Resuming from any cursor in the cycle would repeat rows.
+        cursor = null;
         break;
       }
+      if (next !== null) seenCursors.add(next);
       cursor = next;
       // Count consecutive rate limits only: a long export may meet several.
       rateWaits = 0;

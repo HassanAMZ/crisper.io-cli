@@ -13,11 +13,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { type Session } from "../src/auth/session.js";
 import { type CommandContext } from "../src/commands/context.js";
+import { eventsGuide } from "../src/commands/docs.js";
 import { csvCell, logsExport } from "../src/commands/logs.js";
 import { CliError, EXIT } from "../src/errors.js";
 import { commandsFor } from "../src/invocation.js";
 import { callTool } from "../src/mcp/client.js";
-import { table } from "../src/output.js";
+import { safeText, table } from "../src/output.js";
 import { record } from "../src/record.js";
 
 vi.mock("../src/mcp/client.js", () => ({ callTool: vi.fn() }));
@@ -73,7 +74,7 @@ describe("streaming logs export", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  function run(format: string, force = false) {
+  function run(format: string, force = false, cursor?: string) {
     const ctx: Partial<CommandContext> = {
       signal: controller.signal,
       config: {
@@ -92,6 +93,7 @@ describe("streaming logs export", () => {
       output,
       format,
       force,
+      ...(cursor ? { cursor } : {}),
     });
   }
 
@@ -160,6 +162,43 @@ describe("streaming logs export", () => {
       });
     }
   }
+
+  it.each([
+    { cursors: ["c1", "c1"], start: undefined },
+    { cursors: ["c1", "c2", "c1"], start: undefined },
+    { cursors: ["c2", "c1"], start: "c1" },
+  ])(
+    "stops a cursor cycle from $start through $cursors",
+    async ({ cursors, start }) => {
+      const rows = cursors.map((nextCursor, i) => {
+        const row = { logId: String(i) };
+        tool.mockResolvedValueOnce(reply({ events: [row], nextCursor }));
+        return JSON.stringify(row);
+      });
+      await expect(run("ndjson", false, start)).rejects.toMatchObject({
+        code: "SERVER_ERROR",
+        exit: 1,
+        retryable: true,
+        message: expect.stringContaining("same cursor again"),
+        next: expect.stringContaining("shorter window"),
+        data: {
+          rows: rows.length,
+          pages: rows.length,
+          complete: false,
+          nextCursor: null,
+        },
+      });
+      const requests = tool.mock.calls.filter(
+        (call) => call[2] === "list_events",
+      );
+      expect(requests.map((call) => call[3]?.cursor)).toEqual([
+        start,
+        ...cursors.slice(0, -1),
+      ]);
+      expect(await readFile(output, "utf8")).toBe(rows.join("\n") + "\n");
+      expect(await readdir(dir)).toEqual(["out"]);
+    },
+  );
 
   it("saves completed pages when Ctrl-C interrupts a rate-limit wait", async () => {
     tool
@@ -255,6 +294,68 @@ it("aligns 150,000 rows without spreading them onto the call stack", () => {
   const rows = Array<string[]>(150_000).fill(["x", "ok "]);
   rows[149_999] = ["\x1b", "last"];
   expect(table(rows)).toBe("x     ok\n".repeat(149_999) + "\\x1b  last");
+});
+
+it("matches full padding on 10,000 seeded tables including jagged rows", () => {
+  let seed = 42;
+  function random(limit: number) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * limit);
+  }
+  const values = ["", "", " ", "tail  ", "x", "é", "\t", "\x1b", "😀", null, 0];
+  for (let n = 0; n < 10_000; n++) {
+    const rows = Array.from({ length: random(9) }, () =>
+      Array.from(
+        { length: n % 5 === 0 ? 1 : random(8) },
+        () => values[random(values.length)],
+      ),
+    );
+    const cells = rows.map((row) => row.map(safeText));
+    const widths = (cells[0] ?? []).map((_, i) =>
+      Math.max(...cells.map((row) => row[i]?.length ?? 0)),
+    );
+    const expected = cells
+      .map((row) =>
+        row
+          .map((cell, i) => cell.padEnd(widths[i] ?? 0))
+          .join("  ")
+          .trimEnd(),
+      )
+      .join("\n");
+    expect(table(rows)).toBe(expected);
+  }
+});
+
+it("avoids 256 KiB of discarded padding per sparse log row", () => {
+  const wide = "x".repeat(256 * 1024);
+  const rows = Array<string[]>(100).fill(["ok", "", "", ""]);
+  rows[0] = ["ok", wide, "", ""];
+  // Check the work saved directly so timing noise cannot fail the test.
+  const pad = vi.spyOn(String.prototype, "padEnd");
+  try {
+    const output = table(rows);
+    expect(pad).not.toHaveBeenCalledWith(wide.length);
+    expect(output).toBe("ok  " + wide + "\nok".repeat(99));
+  } finally {
+    pad.mockRestore();
+  }
+});
+
+it("prints all 150,000 forwarded events without overflowing the stack", async () => {
+  const events = Array(150_000).fill({ event: "sale", metaEvent: "Purchase" });
+  tool
+    .mockReset()
+    .mockResolvedValueOnce(reply({ status: "all", events, note: "End" }));
+  const ctx = {
+    config: { origin: "https://example.test" },
+    signal: new AbortController().signal,
+  } as CommandContext;
+  const guide = await eventsGuide(ctx, {} as Session, [], { full: true });
+  expect(guide.human()).toBe(
+    "Events Crisper forwards:\n" +
+      "  sale  →  Meta Purchase\n".repeat(150_000) +
+      "\nEnd\n\n",
+  );
 });
 
 it("skips parsing large runner output and preserves approval commands", () => {

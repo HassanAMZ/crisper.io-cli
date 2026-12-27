@@ -126,13 +126,13 @@ export function table(rows: unknown[][]): string {
   });
   return cells
     .map((row) => {
+      let last = row.length - 1;
+      while (last >= 0 && row[last] === "") last--;
+      if (last < 0) return "";
       let line = "";
-      for (let i = 0; i < row.length; i++) {
-        if (i) line += "  ";
-        const cell = row[i]!;
-        line += i === row.length - 1 ? cell : cell.padEnd(widths[i] ?? 0);
-      }
-      return line.trimEnd();
+      for (let i = 0; i < last; i++)
+        line += row[i]!.padEnd(widths[i] ?? 0) + "  ";
+      return (line + row[last]!).trimEnd();
     })
     .join("\n");
 }
