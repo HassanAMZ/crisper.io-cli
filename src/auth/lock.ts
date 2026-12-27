@@ -1,13 +1,34 @@
 import { randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { CliError, EXIT } from "../errors.js";
 import { abortableSleep } from "./device.js";
 
+/**
+ * One credential writer at a time across processes. Two commands run in
+ * parallel after the access token expires would otherwise both redeem the
+ * same refresh token, and the loser would wipe the winner's new session.
+ * The lock is a file created exclusively; one older than STALE_MS whose owner
+ * is dead (or older than HARD_STALE_MS even if the OS recycled its PID) is
+ * reclaimed atomically via rename. Each holder writes its PID and unique ID
+ * and removes the lock only if that value still matches.
+ */
 const STALE_MS = 60_000;
+const HARD_STALE_MS = 10 * 60_000;
 const WAIT_MS = STALE_MS + 5_000;
+
+const TRANSIENT_FS = new Set(["EPERM", "EACCES", "EBUSY"]);
+const activeHolders = new Set<string>();
 
 type LockOptions<T> = {
   signal?: AbortSignal | undefined;
@@ -18,6 +39,9 @@ function ownerAlive(holder: string) {
   if (!holder.includes(":")) return false;
   const pid = Number(holder.split(":")[0]);
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  // A lock with our own PID is only alive if this process currently holds it
+  // (protects against PID reuse across restarts or containers).
+  if (pid === process.pid) return activeHolders.has(holder);
   try {
     process.kill(pid, 0);
     return true;
@@ -33,6 +57,7 @@ async function reclaim(
   path: string,
   generation: string,
   id: string,
+  forceStale: boolean,
   signal?: AbortSignal,
 ): Promise<boolean> {
   return withLock(
@@ -42,13 +67,15 @@ async function reclaim(
         const owner = await readFile(path, "utf8");
         const current = await stat(path);
         if (identity(current) !== generation) return true;
-        if (ownerAlive(owner)) return false;
+        if (!forceStale && ownerAlive(owner)) return false;
         const tombstone = `${path}.${id}.stale`;
         await rename(path, tombstone);
         await rm(tombstone, { force: true });
         return true;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return true;
+        if (code && TRANSIENT_FS.has(code)) return false;
         throw error;
       }
     },
@@ -106,6 +133,7 @@ export async function withLock<T>(
       signal?.throwIfAborted();
       if (result.done) return result.value;
     }
+    let transient = false;
     try {
       const handle = await open(lockPath, "wx", 0o600);
       try {
@@ -120,23 +148,49 @@ export async function withLock<T>(
         await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
         continue;
       }
-      if (code !== "EEXIST") throw error;
+      if (code && TRANSIENT_FS.has(code)) transient = true;
+      else if (code !== "EEXIST") throw error;
     }
-    const info = await stat(lockPath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (!info) continue;
-    const generation = identity(info);
-    if (observed !== generation) {
-      observed = generation;
-      // Bound the age by observation time too, in case the clocks differ.
-      since = Math.min(now(), info.mtimeMs);
+    if (!transient) {
+      const info = await stat(lockPath).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          if (error.code && TRANSIENT_FS.has(error.code)) {
+            transient = true;
+            return undefined;
+          }
+          throw error;
+        },
+      );
+      if (info === null) {
+        // A dangling symlink causes open("wx") -> EEXIST and stat -> ENOENT.
+        const link = await lstat(lockPath).catch(() => null);
+        if (link?.isSymbolicLink()) {
+          await rm(lockPath, { force: true }).catch(() => {});
+        }
+        continue;
+      }
+      if (info) {
+        const generation = identity(info);
+        if (observed !== generation) {
+          observed = generation;
+          // Bound the age by observation time too, in case the clocks differ.
+          since = Math.min(now(), info.mtimeMs);
+        }
+        const age = now() - since;
+        if (
+          age > STALE_MS &&
+          (await reclaim(
+            lockPath,
+            generation,
+            id,
+            age > HARD_STALE_MS,
+            signal,
+          ))
+        )
+          continue;
+      }
     }
-    if (
-      now() - since > STALE_MS &&
-      (await reclaim(lockPath, generation, id, signal))
-    )
-      continue;
     if (now() - start > WAIT_MS)
       throw new CliError(
         "CONFLICT",
@@ -152,10 +206,12 @@ export async function withLock<T>(
     else await sleep(ms, signal);
     delay = Math.min(100, delay * 2);
   }
+  activeHolders.add(holder);
   try {
     signal?.throwIfAborted();
     return await work();
   } finally {
+    activeHolders.delete(holder);
     const current = await readFile(lockPath, "utf8").catch(() => null);
     if (current === holder) await rm(lockPath, { force: true });
   }

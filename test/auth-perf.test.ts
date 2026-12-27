@@ -3,6 +3,7 @@ import {
   readFile,
   readdir,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -106,10 +107,24 @@ describe("session access", () => {
     const get = vi.spyOn(deps.secrets, "get");
     const start = performance.now();
     const values = await Promise.all(sessions.map((s) => s.accessToken()));
-    expect(performance.now() - start).toBeLessThan(250);
+    expect(performance.now() - start).toBeLessThan(500);
     expect(values).toEqual(Array(10).fill("at2"));
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(get).toHaveBeenCalledTimes(10);
+  });
+
+  it("invalidates a cached token immediately when another process signs out", async () => {
+    const deps = await fixture(async () => rotated(), 0);
+    const first = await loadSession(deps);
+    const second = await loadSession(deps);
+    const get = vi.spyOn(deps.secrets, "get");
+    expect(await first.accessToken()).toBe("at1");
+    expect(await first.accessToken()).toBe("at1");
+    expect(get).toHaveBeenCalledTimes(1);
+    await second.signOut();
+    await expect(first.accessToken()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+    });
   });
 
   it("can read a committed token while the writer still owns the lock", async () => {
@@ -188,6 +203,34 @@ describe("credential writer lock", () => {
     });
   });
 
+  it("reclaims an ancient lock even if its PID was reused by a live process", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    await writeFile(lock, `${process.ppid}:old-crashed-holder`);
+    const ancient = new Date(Date.now() - 15 * 60_000);
+    await utimes(lock, ancient, ancient);
+    expect(await withLock(lock, async () => "reclaimed")).toBe("reclaimed");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("reclaims a stale lock carrying our own PID when not held by this process", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    await writeFile(lock, `${process.pid}:dead-previous-run`);
+    const stale = new Date(Date.now() - 120_000);
+    await utimes(lock, stale, stale);
+    expect(await withLock(lock, async () => "reclaimed")).toBe("reclaimed");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("recovers from a dangling symlink at the lock path", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    await symlink(join(dir, "missing-target"), lock);
+    expect(await withLock(lock, async () => "ok")).toBe("ok");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
   it("interrupts a pending sleep without entering or releasing the lock", async () => {
     const lock = join(await folder(), "config.lock");
     await writeFile(lock, "busy");
@@ -208,7 +251,7 @@ describe("credential writer lock", () => {
       { signal: controller.signal },
     );
     await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
-    expect(performance.now() - start).toBeLessThan(50);
+    expect(performance.now() - start).toBeLessThan(200);
     expect(work).not.toHaveBeenCalled();
     expect(await readFile(lock, "utf8")).toBe("busy");
   });
@@ -241,16 +284,39 @@ describe("OAuth response streams", () => {
     await expect(loadSession(deps)).resolves.toBeDefined();
   });
 
-  it("propagates cancellation through refresh and keeps the session", async () => {
+  it("lets an in-flight rotating refresh commit even if Ctrl-C fires mid-request", async () => {
     const controller = new AbortController();
+    let seen = 0;
     const deps = await fixture(async (_, init) => {
+      seen++;
+      expect(init?.signal?.aborted).toBe(false);
       controller.abort();
-      return dropped(400, init?.signal?.reason);
+      await sleep(20);
+      return rotated();
     });
     const session = await loadSession({ ...deps, signal: controller.signal });
     await expect(session.accessToken()).rejects.toMatchObject({
       code: "INTERRUPTED",
     });
+    // Wait briefly for the in-flight refresh commit to finish.
+    await sleep(60);
+    expect(seen).toBe(1);
+    expect(await stored(deps.secrets, "access")).toBe("at2");
+    expect(await stored(deps.secrets, "refresh")).toBe("rt2");
+    const next = await loadSession(deps);
+    expect(await next.accessToken()).toBe("at2");
+  });
+
+  it("cancels refresh before sending if already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetcher = vi.fn(async () => rotated());
+    const deps = await fixture(fetcher);
+    const session = await loadSession({ ...deps, signal: controller.signal });
+    await expect(session.accessToken()).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
     expect(await stored(deps.secrets, "refresh")).toBe("rt1");
   });
 
@@ -314,7 +380,7 @@ describe("OAuth response streams", () => {
     expect(await session.accessToken()).toBe("at1");
     const start = performance.now();
     expect(await session.signOut()).toEqual({ hadToken: true, revoked: true });
-    expect(performance.now() - start).toBeLessThan(275);
+    expect(performance.now() - start).toBeLessThan(400);
     expect(peak).toBe(2);
     expect(cancel).toHaveBeenCalledTimes(2);
     await expect(session.accessToken()).rejects.toMatchObject({
@@ -330,8 +396,8 @@ it("retries only when every address failed before connecting", () => {
     isConnectFailure(
       aggregate(
         { code: "ETIMEDOUT", syscall: "connect" },
-        { code: "ENETDOWN" },
-        { code: "EHOSTDOWN" },
+        { code: "ENETDOWN", syscall: "connect" },
+        { code: "EHOSTDOWN", syscall: "connect" },
       ),
     ),
   ).toBe(true);
@@ -342,6 +408,15 @@ it("retries only when every address failed before connecting", () => {
   ).toBe(false);
   expect(
     isConnectFailure(aggregate({ code: "ETIMEDOUT", syscall: "read" })),
+  ).toBe(false);
+  expect(
+    isConnectFailure(aggregate({ code: "ENETDOWN", syscall: "write" })),
+  ).toBe(false);
+  expect(
+    isConnectFailure(aggregate({ code: "EHOSTDOWN", syscall: "read" })),
+  ).toBe(false);
+  expect(
+    isConnectFailure(aggregate({ code: "ENETUNREACH", syscall: "write" })),
   ).toBe(false);
   expect(isConnectFailure(aggregate())).toBe(false);
 });

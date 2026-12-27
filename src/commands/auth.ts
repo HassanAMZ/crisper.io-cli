@@ -185,11 +185,18 @@ export async function login(
   try {
     ({ organizations, userId } = await fetchOrganizations(ctx, session));
   } catch (error) {
-    // An already-aborted signal would skip cleanup of this unverified sign-in.
-    const signal = ctx.signal.aborted ? AbortSignal.timeout(1_000) : ctx.signal;
+    // An already-aborted signal would skip cleanup of this unverified sign-in;
+    // give the fallback clear its own fresh budget and never mask the original error.
+    const cleanupSignal = () =>
+      ctx.signal.aborted ? AbortSignal.timeout(1_000) : ctx.signal;
     await session
-      .signOut({ signal })
-      .catch(() => clearSession({ ...deps, signal }, session.profile));
+      .signOut({ signal: cleanupSignal() })
+      .catch(() =>
+        clearSession(
+          { ...deps, signal: AbortSignal.timeout(1_000) },
+          session.profile,
+        ).catch(() => {}),
+      );
     throw error;
   }
   const samePerson =

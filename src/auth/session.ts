@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+
 import { type CliConfig } from "../config.js";
 import { CliError, EXIT, authRequired } from "../errors.js";
 import { type TokenSet } from "./device.js";
@@ -269,9 +271,75 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
   const n = names(config, key.clientId, key.slot);
 
   let cachedToken: string | null = null;
+  let cachedConfigTag: string | null = null;
   let reading: Promise<string | null> | null = null;
   let refreshing: Promise<string> | null = null;
   let signedOut = false;
+
+  const configTag = async (): Promise<string | null> => {
+    try {
+      const s = await stat(configs.file);
+      return `${s.ino}:${s.mtimeMs}:${s.size}`;
+    } catch {
+      return null;
+    }
+  };
+
+  // Race a shared promise against a caller's own signal without cancelling
+  // the underlying in-flight work (e.g. a rotating token refresh).
+  const raceSignal = <T>(
+    promise: Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(
+        new CliError("INTERRUPTED", "Interrupted.", { exit: EXIT.interrupted }),
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () =>
+        reject(
+          new CliError("INTERRUPTED", "Interrupted.", {
+            exit: EXIT.interrupted,
+          }),
+        );
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+  };
+
+  // Verify the config folder still holds this sign-in before reusing a cached
+  // token: a fast stat() avoids both JSON parsing and OS Keychain IPC on the
+  // hot path, and re-reads config.json whenever an atomic rename replaces it.
+  const verifyCached = async (): Promise<boolean> => {
+    const tag = await configTag();
+    if (tag !== null && tag === cachedConfigTag) return true;
+    const latest = await configs.read();
+    const current = latest.profiles[config.origin];
+    if (!current || !sameSignIn(current, key)) {
+      cachedToken = null;
+      cachedConfigTag = null;
+      signedOut = true;
+      throw authRequired();
+    }
+    cachedConfigTag = tag;
+    if (current.expiresAt !== profile.expiresAt) {
+      Object.assign(profile, current);
+      cachedToken = null;
+      return false;
+    }
+    return true;
+  };
 
   // Saved only while this folder still holds this sign-in: a newer one made
   // here meanwhile is never overwritten by an older process. The caller
@@ -280,12 +348,14 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
     const current = latest.profiles[config.origin];
     if (!current || !sameSignIn(current, key)) {
       cachedToken = null;
+      cachedConfigTag = null;
       signedOut = true;
       return;
     }
     Object.assign(current, patch);
     await configs.write(latest);
     Object.assign(profile, patch);
+    cachedConfigTag = await configTag();
   };
 
   const readAccess = () =>
@@ -303,6 +373,7 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
         const fresh = await secrets.get(n.access);
         if (fresh && fresh !== rejected) {
           Object.assign(profile, current);
+          cachedConfigTag = await configTag();
           return fresh;
         }
       }
@@ -320,6 +391,13 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
           await clearHeld(deps, key, latest);
           throw expired();
         }
+        // Stop before sending if already cancelled. Once sent, let a rotating
+        // refresh finish and commit under its 15 s timeout so the new refresh
+        // token is never lost and the user isn't signed out on the next run.
+        if (signal?.aborted)
+          throw new CliError("INTERRUPTED", "Interrupted.", {
+            exit: EXIT.interrupted,
+          });
         let tokens: TokenSet;
         try {
           tokens = await refreshTokens(
@@ -328,7 +406,6 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
               clientId: profile.clientId,
               refreshToken,
               resource: profile.resource,
-              signal,
             },
             fetcher,
             now,
@@ -363,23 +440,28 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
     async accessToken({ forceRefresh = false, signal = deps.signal } = {}) {
       signal?.throwIfAborted();
       if (signedOut) throw authRequired();
-      if (refreshing) return refreshing;
+      if (refreshing) return raceSignal(refreshing, signal);
       const stale =
         profile.expiresAt !== 0 && profile.expiresAt - REFRESH_SKEW_MS <= now();
       if (!forceRefresh && !stale) {
-        if (cachedToken) return cachedToken;
+        if (cachedToken && (await verifyCached())) {
+          signal?.throwIfAborted();
+          if (cachedToken) return cachedToken;
+        }
         const stored = await readAccess();
         signal?.throwIfAborted();
         if (signedOut) throw authRequired();
-        if (refreshing) return refreshing;
+        if (refreshing) return raceSignal(refreshing, signal);
         if (stored) {
           cachedToken = stored;
+          cachedConfigTag = await configTag();
           return stored;
         }
       }
       const rejected = forceRefresh ? (cachedToken ?? readAccess()) : null;
       cachedToken = null;
-      refreshing = Promise.resolve(rejected)
+      cachedConfigTag = null;
+      const inFlight = Promise.resolve(rejected)
         .then((token) => refresh(token, signal))
         .then((token) => {
           if (signedOut) throw authRequired();
@@ -387,9 +469,12 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
           return token;
         })
         .finally(() => {
-          refreshing = null;
+          if (refreshing === inFlight) refreshing = null;
         });
-      return refreshing;
+      refreshing = inFlight;
+      // Avoid unhandled rejection if the caller aborts while the refresh finishes saving.
+      inFlight.catch(() => {});
+      return raceSignal(inFlight, signal);
     },
     async signOut({ signal = deps.signal } = {}) {
       cachedToken = null;

@@ -161,17 +161,30 @@ export class ConfigStore {
   }
 
   async read(): Promise<ConfigFile> {
-    try {
-      const parsed: unknown = JSON.parse(await readFile(this.file, "utf8"));
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        (parsed as ConfigFile).version === 1 &&
-        typeof (parsed as ConfigFile).profiles === "object"
-      )
-        return parsed as ConfigFile;
-    } catch {
-      // Missing or unreadable: start fresh. Secrets are keyed separately.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const parsed: unknown = JSON.parse(await readFile(this.file, "utf8"));
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          (parsed as ConfigFile).version === 1 &&
+          typeof (parsed as ConfigFile).profiles === "object"
+        )
+          return parsed as ConfigFile;
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        // Brief sharing errors on Windows while another process renames config.json.
+        if (
+          attempt < 3 &&
+          (code === "EPERM" || code === "EACCES" || code === "EBUSY")
+        ) {
+          await new Promise((r) => setTimeout(r, 10 * (attempt + 1)));
+          continue;
+        }
+        // Missing or unreadable: start fresh. Secrets are keyed separately.
+        break;
+      }
     }
     return { version: 1, profiles: {} };
   }
@@ -192,13 +205,13 @@ export class ConfigStore {
     const data = JSON.stringify(config, null, 2) + "\n";
     const write = () => writeFile(tmp, data, { flag: "wx", mode: 0o600 });
     try {
-      await write();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await this.ensureDirectory();
-      await write();
-    }
-    try {
+      try {
+        await write();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await this.ensureDirectory();
+        await write();
+      }
       await rename(tmp, this.file);
     } catch (error) {
       await rm(tmp, { force: true }).catch(() => {});

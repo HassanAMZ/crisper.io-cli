@@ -17,14 +17,22 @@ const CONNECT_FAILURES = new Set([
   "EHOSTDOWN",
 ]);
 
+const STRICT_CONNECT_SYSCALL = new Set([
+  "ETIMEDOUT",
+  "ENETDOWN",
+  "EHOSTDOWN",
+]);
+
 function failedToConnect(cause: unknown): boolean {
   // Dual-stack connection attempts can fail differently on IPv4 and IPv6.
   if (cause instanceof AggregateError)
     return cause.errors.length > 0 && cause.errors.every(failedToConnect);
   const error = cause as NodeJS.ErrnoException | null;
   if (!error?.code || !CONNECT_FAILURES.has(error.code)) return false;
-  // A timeout during a read or write may follow a successful request.
-  return error.code !== "ETIMEDOUT" || error.syscall === "connect";
+  // Post-connect read/write socket errors must never be retried.
+  if (STRICT_CONNECT_SYSCALL.has(error.code))
+    return error.syscall === "connect";
+  return error.syscall === undefined || error.syscall === "connect";
 }
 
 export function isConnectFailure(error: unknown): boolean {
