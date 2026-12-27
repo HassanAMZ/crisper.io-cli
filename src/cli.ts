@@ -833,11 +833,17 @@ export function createProgram(deps: ProgramDeps = {}): {
             ? "preview and confirm a shared Logs re-send; acceptance is not delivery"
             : "inspect a log's outgoing IDs without raw bodies",
         )
-        .requiredOption("--log <id>", "incoming log ID from logs list")
         .option("--at <iso>", "that log's ISO time"),
     );
-    if (operation === "resend")
+    if (operation === "resend-options")
+      node.requiredOption("--log <id>", "incoming log ID from logs list");
+    else
       node
+        .option("--log <id>", "incoming log ID from logs list")
+        .option(
+          "--logs <ids>",
+          "1 to 10 comma-separated incoming log IDs from logs list (batch Meta/TikTok undelivered re-send)",
+        )
         .requiredOption("--integration <id>", "attached integration ID")
         .option(
           "--outgoing <id>",
@@ -858,12 +864,11 @@ export function createProgram(deps: ProgramDeps = {}): {
         )
         .option("--yes", "approve only the supplied --confirmation", false);
     node.action((flags) =>
-      signedIn(`logs ${operation}`, async (ctx, session) =>
-        (await import("./commands/settings.js")).settingsCommand(
+      run(`logs ${operation}`, argvForRun, async (ctx) =>
+        (await import("./commands/settings.js")).resendCommand(
           ctx,
-          session,
           flags,
-          operation === "resend" ? "resend_event" : "get_resend_options",
+          operation,
         ),
       ),
     );

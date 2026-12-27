@@ -44,7 +44,10 @@ export const EXAMPLES: Record<string, string[]> = {
   "logs resend-options": [
     "crisper logs resend-options --log <id> --at 2026-11-05T00:00:00Z --json",
   ],
-  "logs resend": ["crisper logs resend --log <id> --integration <id> --json"],
+  "logs resend": [
+    "crisper logs resend --log <id> --integration <id> --json",
+    "crisper logs resend --logs l1,l2 --integration <id> --preview --json",
+  ],
   login: ["crisper login", "crisper login --no-browser"],
   logout: ["crisper logout"],
   "auth status": ["crisper auth status --json"],

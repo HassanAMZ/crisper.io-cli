@@ -1,61 +1,35 @@
 import type { Session } from "../auth/session.js";
 import { CliError, EXIT } from "../errors.js";
 import { callTool } from "../mcp/client.js";
-import { safeText } from "../output.js";
+import { safeText, table } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
-import type { CommandContext } from "./context.js";
+import { type CommandContext, sessionOf } from "./context.js";
 import { type TargetFlags, assertFastDefaultOrg, resolveSite } from "./target.js";
 
-type Flags = TargetFlags & {
-  yes?: boolean;
-  preview?: boolean;
-  confirmation?: string;
-  inputStdin?: boolean;
-  log?: string;
-  at?: string;
-  integration?: string;
-  outgoing?: string;
-  collection?: string;
-};
+type ResendFlags = TargetFlags &
+  ApprovalFlags & {
+    log?: string;
+    logs?: string;
+    at?: string;
+    integration?: string;
+    outgoing?: string;
+    collection?: string;
+  };
 
 /** Thin MCP client: all eligibility, state and payload handling stays on the server. */
 export async function settingsCommand(
   ctx: CommandContext,
   session: Session,
-  flags: Flags,
+  flags: TargetFlags & ApprovalFlags,
   tool: string,
 ) {
-  const update = tool.startsWith("update_");
-  const write = update || tool === "resend_event";
+  const write = tool.startsWith("update_");
   const input: Record<string, unknown> = {};
   approvalFlagsOrThrow(flags);
   if (flags.confirmation) input.confirmation = flags.confirmation;
-  if (update && flags.inputStdin)
+  if (write && flags.inputStdin)
     Object.assign(input, parseChange(await ctx.prompter.stdin(ctx.signal), tool));
-  if (tool === "resend_event" || tool === "get_resend_options") {
-    if (!flags.log || (tool === "resend_event" && !flags.integration))
-      throw new CliError(
-        "INVALID_ARGUMENT",
-        "Use --log and, for re-send, --integration.",
-        { exit: EXIT.usage },
-      );
-    input.logId = flags.log;
-    if (flags.at) {
-      const seconds = Date.parse(flags.at) / 1000;
-      if (!Number.isFinite(seconds))
-        throw new CliError(
-          "INVALID_ARGUMENT",
-          "Use the log's ISO time with --at.",
-          { exit: EXIT.usage },
-        );
-      input.logDateUnix = seconds;
-    }
-    if (flags.integration) input.integrationId = flags.integration;
-    if (flags.outgoing) input.outgoingLogId = flags.outgoing;
-    if (flags.collection) input.eventCollection = flags.collection;
-  }
-  // Resend options omit orgId, so they still need a fresh site lookup.
   const fastDefault = tool === "get_site_settings" || tool === "get_alert_settings";
   const resolved = await resolveSite(ctx, session, flags, {
     fastDefault,
@@ -63,7 +37,7 @@ export async function settingsCommand(
   });
   const { site } = resolved;
   input.websiteId = site.websiteId;
-  if (update && !flags.inputStdin) {
+  if (write && !flags.inputStdin) {
     const raw = await ctx.prompter.secret("Change JSON (hidden; see --help): ");
     Object.assign(input, parseChange(raw, tool));
   }
@@ -93,6 +67,83 @@ function parseChange(raw: string, tool: string) {
       { exit: EXIT.usage },
     );
   }
+}
+
+export async function resendCommand(
+  ctx: CommandContext,
+  flags: ResendFlags,
+  operation: "resend-options" | "resend",
+) {
+  const write = operation === "resend";
+  const { logs } = flags;
+  const batch = logs !== undefined;
+  if (batch ? !write || flags.log !== undefined : !flags.log)
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      write ? "Use exactly one of --log or --logs." : "Use --log.",
+      { exit: EXIT.usage },
+    );
+  if (write && !flags.integration?.trim())
+    throw new CliError("INVALID_ARGUMENT", "Use --integration.", {
+      exit: EXIT.usage,
+    });
+  approvalFlagsOrThrow(flags);
+  const input: Record<string, unknown> = {};
+  if (flags.integration) input.integrationId = flags.integration;
+  if (flags.collection) input.eventCollection = flags.collection;
+  if (flags.confirmation) input.confirmation = flags.confirmation;
+  if (batch) {
+    if (flags.confirmation !== undefined && !flags.confirmation.trim())
+      throw new CliError(
+        "INVALID_ARGUMENT",
+        "Use a non-empty --confirmation.",
+        {
+          exit: EXIT.usage,
+        },
+      );
+    if (flags.at !== undefined || flags.outgoing !== undefined)
+      throw new CliError(
+        "INVALID_ARGUMENT",
+        "Do not combine --logs with --at or --outgoing.",
+        { exit: EXIT.usage },
+      );
+    const ids = logs.split(",").map((id) => id.trim());
+    if (ids.length > 10 || ids.some((id) => !id || id.length > 256))
+      throw new CliError(
+        "INVALID_ARGUMENT",
+        "Use --logs with 1 to 10 comma-separated IDs of up to 256 characters each.",
+        { exit: EXIT.usage },
+      );
+    input.logIds = [...new Set(ids)];
+  } else {
+    input.logId = flags.log;
+    if (flags.at) {
+      const seconds = Date.parse(flags.at) / 1000;
+      if (!Number.isFinite(seconds))
+        throw new CliError(
+          "INVALID_ARGUMENT",
+          "Use the log's ISO time with --at.",
+          { exit: EXIT.usage },
+        );
+      input.logDateUnix = seconds;
+    }
+    if (flags.outgoing) input.outgoingLogId = flags.outgoing;
+  }
+  const session = await sessionOf(ctx);
+  // Writes and resend options (which omit orgId) need a fresh site lookup.
+  const { site } = await resolveSite(ctx, session, flags, { fresh: true });
+  input.websiteId = site.websiteId;
+  if (batch)
+    return callWithApproval(
+      ctx,
+      session,
+      "resend_events_batch",
+      input,
+      flags,
+      true,
+    );
+  const tool = write ? "resend_event" : "get_resend_options";
+  return callWithApproval(ctx, session, tool, input, flags, write);
 }
 
 type ApprovalFlags = {
@@ -132,14 +183,23 @@ export async function callWithApproval(
     { write, signal: ctx.signal },
   );
   let d = record(data);
+  const batch = tool === "resend_events_batch";
   if (write && d.status === "confirmation_required") {
-    if (flags.confirmation || typeof d.confirmation !== "string")
+    if (batch && flags.confirmation) return batchOutcome(d);
+    if (
+      flags.confirmation ||
+      typeof d.confirmation !== "string" ||
+      (batch && !d.confirmation.trim())
+    )
       throw new CliError(
         "CAPABILITY_UNAVAILABLE",
         "The server did not return a confirmation.",
         { exit: EXIT.unavailable },
       );
-    const changes = [safeText(JSON.stringify(d.changes)), safeText(d.note)];
+    const changes =
+      batch && d.changes == null
+        ? batchImpact(d, input)
+        : [safeText(JSON.stringify(d.changes)), safeText(d.note)];
     ctx.writer.err(changes.join("\n"));
     // A returned command must approve this exact nonce, never a fresh preview.
     const argv = (ctx.argv ?? []).filter(
@@ -166,11 +226,18 @@ export async function callWithApproval(
       );
     } catch (error) {
       if (error instanceof CliError && error.code === "CONFIRMATION_REQUIRED") {
-        error.data = { ...d, ...record(error.data), changes: d.changes };
+        error.data = {
+          ...d,
+          ...record(error.data),
+          changes: batch ? (d.changes ?? changes) : d.changes,
+        };
         if (flags.preview)
           return {
             data: error.data,
-            human: () => safeText(JSON.stringify(error.data, null, 2)),
+            human: () =>
+              batch
+                ? `After approval: ${safeText(record(error.data).confirmCommand)}`
+                : safeText(JSON.stringify(error.data, null, 2)),
           };
       }
       throw error;
@@ -185,6 +252,7 @@ export async function callWithApproval(
     ));
     d = record(data);
   }
+  if (batch) return batchOutcome(d);
   if (
     write &&
     ![
@@ -218,4 +286,71 @@ export async function callWithApproval(
       { data },
     );
   return { data, human: () => safeText(JSON.stringify(data, null, 2)) };
+}
+
+function batchImpact(
+  d: Record<string, unknown>,
+  input: Record<string, unknown>,
+) {
+  const count =
+    d.logCount ?? (Array.isArray(input.logIds) ? input.logIds.length : 0);
+  const target = d.integrationName ?? input.integrationId;
+  return [
+    `Re-send ${safeText(count)} logged events to ${safeText(d.platform ?? "integration")} (${safeText(target)})`,
+    safeText(d.instructions),
+    safeText(d.note),
+  ].filter(Boolean);
+}
+
+function batchOutcome(data: Record<string, unknown>) {
+  const { status, total, sent, alreadySent, failed, results, note } = data;
+  const rows = Array.isArray(results) ? results.map(record) : [];
+  if (
+    status !== "completed" ||
+    !Array.isArray(results) ||
+    total !== rows.length ||
+    sent !== rows.filter((r) => r.status === "sent").length ||
+    alreadySent !== rows.filter((r) => r.status === "already_sent").length ||
+    failed !== rows.filter((r) => r.status === "failed").length ||
+    total !== sent + alreadySent + failed
+  )
+    throw Object.assign(
+      new CliError(
+        "WRITE_UNCONFIRMED",
+        "The server did not confirm the batch outcome. Inspect Logs before retrying.",
+        { exit: EXIT.unconfirmed },
+      ),
+      { data },
+    );
+  if (total > 0 && sent === 0 && alreadySent === 0 && failed > 0) {
+    const unknown = rows.some((row) =>
+      /unknown|could not be confirmed/i.test(safeText(row.message)),
+    );
+    throw Object.assign(
+      new CliError(
+        unknown ? "WRITE_UNCONFIRMED" : "NOT_OBSERVED",
+        unknown
+          ? "At least one re-send outcome is unknown. Inspect Logs before retrying."
+          : "All re-sends failed. Inspect Logs before retrying.",
+        { exit: unknown ? EXIT.unconfirmed : EXIT.customerAction },
+      ),
+      { data },
+    );
+  }
+  return {
+    data,
+    human: () =>
+      [
+        `Sent: ${sent}, already sent: ${alreadySent}, failed: ${failed}`,
+        table([
+          ["LOG ID", "STATUS", "MESSAGE"],
+          ...rows.map((row) =>
+            [row.logId, row.status, row.message].map(safeText),
+          ),
+        ]),
+        safeText(note),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+  };
 }

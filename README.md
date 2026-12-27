@@ -208,9 +208,22 @@ expires after ten minutes and binds actor, org, site, request, payload,
 credentials and attempt state. Eight reusable approval slots per org bound
 retention; a later preview may displace an earlier one.
 
+For 1 to 10 undelivered events on one Meta or TikTok integration, use incoming
+IDs from `logs list`. Review the count and target before running the returned
+`data.confirmCommand`. A batch skips individual payload previews. Use `--log`
+for an individual preview or when you need `--at` or `--outgoing`.
+
+```sh
+crisper logs resend --site example.com --logs l1,l2 --integration <id> --preview --json
+```
+
+A batch can exit 0 with partial failures. Check `data.results` for each log's
+status and message. If all fail, the command exits 8 for any unknown outcome
+or 6 for definitive failures.
+
 `resend-options` includes safe attempt summaries from the newest 100 site
 attempts; truncation means missing history is unknown. An acceptance is not
-delivery or attribution. Unknown re-send outcomes exit 8, definitive rejection
-exits 6. Inspect Logs before retrying; never blindly repeat an unknown attempt.
-No arbitrary payload/destination, bulk re-send, billing, archive, DNS or GTM
-operation is added by these commands.
+delivery or attribution. For one event, an unknown outcome exits 8 and a
+definitive rejection exits 6. Inspect Logs before retrying. Never blindly repeat
+an unknown attempt. These commands cannot change the payload or destination,
+billing, archives, DNS or GTM.
