@@ -12,6 +12,7 @@ import { humanStatus } from "./setup.js";
 import {
   type Site,
   type TargetFlags,
+  assertFastDefaultOrg,
   chooseSite,
   listSites,
   normalizeDomain,
@@ -29,7 +30,7 @@ export async function sitesList(
   flags: TargetFlags,
 ) {
   const orgId = await resolveOrg(ctx, session, flags.org);
-  const result = await listSites(ctx, session, orgId, { fresh: true });
+  const result = await listSites(ctx, session, orgId);
   const current = session.profile.defaultSiteId ?? null;
   const domain = result.sites.find((s) => s.websiteId === current)?.domain;
   if (domain && domain !== session.profile.defaultSiteDomain)
@@ -54,7 +55,7 @@ export async function sitesList(
       if (result.truncated)
         lines.push(
           "",
-          "Only the first 100 websites are listed; see the dashboard for the rest.",
+          `Only the first ${result.sites.length} websites are listed; see the dashboard for the rest.`,
         );
       return lines.join("\n");
     },
@@ -85,7 +86,7 @@ export async function sitesUse(
     ({ orgId, site } = await resolveSite(ctx, session, flags, { fresh: true }));
   } else {
     orgId = await resolveOrg(ctx, session, flags.org);
-    const { sites } = await listSites(ctx, session, orgId, { fresh: true });
+    const { sites } = await listSites(ctx, session, orgId);
     if (sites.length === 0)
       throw new CliError(
         "CUSTOMER_ACTION_REQUIRED",
@@ -173,7 +174,10 @@ export async function sitesStatus(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, {
+    fastDefault: true,
+  });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -182,6 +186,7 @@ export async function sitesStatus(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const s = record(d.setup);
   const setup: Setup = {
@@ -238,7 +243,10 @@ export async function sitesHealth(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, {
+    fastDefault: true,
+  });
+  const { site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
@@ -247,6 +255,7 @@ export async function sitesHealth(
     ctx.fetcher,
     { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   const d = record(data);
   const c = record(d.conversions);
   const today = record(c.today);
@@ -361,9 +370,7 @@ export async function sitesHealthAll(
   const signal = AbortSignal.any([ctx.signal, stop.signal]);
   const batch = { ...ctx, signal };
   const orgId = await resolveOrg(batch, session, flags.org);
-  const { sites, truncated } = await listSites(batch, session, orgId, {
-    allPages: true,
-  });
+  const { sites, truncated } = await listSites(batch, session, orgId);
   const results: Array<HealthRow | undefined> = Array.from({
     length: sites.length,
   });

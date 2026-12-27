@@ -6,6 +6,7 @@ import { approvalFlagsOrThrow, callWithApproval } from "./settings.js";
 import {
   type Site,
   type TargetFlags,
+  assertFastDefaultOrg,
   listSites,
   normalizeDomain,
   resolveOrg,
@@ -57,24 +58,34 @@ export async function keyEventsCommand(
       );
     input.keyEvents = list(flags.events);
   }
+  let resolvedSite: { orgId: string; fastDefault: boolean } | null = null;
   if (ORG_OPERATIONS.includes(operation))
     input.orgId = await resolveOrg(ctx, session, flags.org);
-  else
-    input.websiteId = (
-      await resolveSite(ctx, session, flags, { fresh: write })
-    ).site.websiteId;
+  else {
+    const resolved = await resolveSite(ctx, session, flags, {
+      fastDefault: operation === "get",
+      fresh: write,
+    });
+    resolvedSite = resolved;
+    input.websiteId = resolved.site.websiteId;
+  }
   if (operation === "apply") {
     if (flags.sites) {
-      // Bulk changes use the current domain assignments.
-      const { sites } = await listSites(ctx, session, String(input.orgId), {
-        fresh: true,
+      // A later exact ID takes precedence over a domain on an earlier page.
+      const wanted = list(flags.sites);
+      const pending = new Set(wanted);
+      const { sites } = await listSites(ctx, session, String(input.orgId), (page) => {
+        for (const site of page) pending.delete(site.websiteId);
+        return pending.size === 0;
       });
-      input.websiteIds = matchSiteIds(sites, list(flags.sites));
+      input.websiteIds = matchSiteIds(sites, wanted);
     }
     if (flags.newSites) input.includeNewSites = true;
   }
   if (flags.confirmation) input.confirmation = flags.confirmation;
-  return callWithApproval(ctx, session, tool, input, flags, write);
+  const result = await callWithApproval(ctx, session, tool, input, flags, write);
+  if (resolvedSite) assertFastDefaultOrg(resolvedSite, result.data);
+  return result;
 }
 
 /** --sites takes websiteIds or domains, matched only inside the organization. */

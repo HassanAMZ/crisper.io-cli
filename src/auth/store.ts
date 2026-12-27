@@ -135,7 +135,7 @@ export type Profile = {
   defaultOrgId: string | null;
   /** Site chosen with `crisper sites use`; cleared when the organization changes. */
   defaultSiteId?: string | null;
-  /** Names for the interactive prompt only; never used to pick a target. */
+  /** Names to show people; never used to pick a target (the IDs above do). */
   defaultOrgName?: string | null;
   defaultSiteDomain?: string | null;
   signedInAt: string;

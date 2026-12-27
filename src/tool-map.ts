@@ -1,10 +1,10 @@
 /**
  * Which Crisper MCP tools each command covers, so every tool has a command
  * and every command names tools that exist. The first tool is the command's
- * own call (site commands also call list_sites to find the site); later ones
- * are equivalent tools on the server (older names or the same page), covered
- * by that command rather than given verbs of their own. Commands that only
- * work on this computer map to [].
+ * own call (site commands also call list_sites to find the site, except reads
+ * of the saved default site); later ones are equivalent tools on the server
+ * (older names or the same page), covered by that command rather than given
+ * verbs of their own. Commands that only work on this computer map to [].
  *
  * Checked by test/parity.test.ts against the live server's tool list, and by
  * the server's own repository against its code.

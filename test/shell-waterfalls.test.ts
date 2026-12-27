@@ -287,7 +287,8 @@ it.each([
   expect(await h.run(status)).toBe(0);
   expect(await h.run([...argv, "--json"])).toBe(0);
   const before = h.count("list_sites");
-  expect(await h.run(status)).toBe(0);
+  // Explicit lookups still have to refresh after a selection change.
+  expect(await h.run([...status, "--site", "id0"])).toBe(0);
   expect(h.count("list_sites")).toBe(before + 1);
 });
 
@@ -301,6 +302,8 @@ it("refreshes on a miss, explicit list or revoked access and isolates organizati
   h.state.fail = 403;
   expect(await h.run(status)).toBe(4);
   expect(await h.run(status)).toBe(0);
+  expect(h.count("list_sites")).toBe(3);
+  expect(await h.run([...status, "--site", "id0"])).toBe(0);
   expect(h.count("list_sites")).toBe(4);
   expect(await h.run([...status, "--org", other, "--site", "id1"])).toBe(0);
   expect(await h.run([...status, "--org", other])).toBe(2);

@@ -51,22 +51,22 @@ export async function resolveOrg(
 
 export const MAX_SITE_PAGES = 50;
 
+/** Always start a new listing. Only a targeted lookup may stop early. */
 export async function listSites(
   ctx: CommandContext,
   session: Session,
   orgId: string,
-  { fresh = false, allPages = false } = {},
+  stopAfterPage?: (sites: Site[]) => boolean,
 ): Promise<SiteList> {
   const cache = ctx.shell?.sites;
-  if (fresh || allPages) cache?.delete(orgId);
-  const cached = cache?.get(orgId);
-  if (cached) return cached;
+  cache?.delete(orgId);
   const sites: Site[] = [];
   const seenSites = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 1; ; page++) {
     const result = await listSitesPage(ctx, session, orgId, cursor);
+    const offset = sites.length;
     for (const site of result.sites) {
       if (seenSites.has(site.websiteId)) continue;
       seenSites.add(site.websiteId);
@@ -74,7 +74,7 @@ export async function listSites(
     }
     const { truncated, nextCursor } = result;
     if (
-      !allPages ||
+      stopAfterPage?.(sites.slice(offset)) ||
       !truncated ||
       page >= MAX_SITE_PAGES ||
       typeof nextCursor !== "string" ||
@@ -132,37 +132,99 @@ async function listSitesPage(
   };
 }
 
+export type ResolveOptions = {
+  /**
+   * Trust the site saved by `crisper sites use` without listing the
+   * organization's sites first. Only for commands that change nothing: the
+   * returned site has no siteType or dashboardUrl.
+   */
+  fastDefault?: boolean;
+  /** Bypass the shell cache before a change or a new selection. */
+  fresh?: boolean;
+};
+
+const wrongOrgError = () =>
+  new CliError(
+    "INVALID_ARGUMENT",
+    "Your saved website belongs to a different organization.",
+    {
+      exit: EXIT.usage,
+      next: "Pass --site, or run `crisper sites use <domain>` for this organization.",
+    },
+  );
+
+/**
+ * When a saved default skipped `list_sites`, check the server's returned
+ * `orgId` against the resolved organization so a site moved between two
+ * organizations this login can see never displays or exports under the wrong
+ * organization context.
+ */
+export function assertFastDefaultOrg(
+  resolved: { orgId: string; fastDefault?: boolean },
+  data: unknown,
+): void {
+  if (!resolved.fastDefault || !isRecord(data)) return;
+  if (typeof data.orgId === "string" && data.orgId !== resolved.orgId)
+    throw wrongOrgError();
+}
+
 /**
  * Which site a command acts on: --site (a websiteId or a domain), else the
  * saved default, else the organization's only site. A domain is matched only
  * inside the chosen organization, so a typo can never reach another tenant.
+ *
+ * With `fastDefault`, a saved default in its own organization is used as is.
+ * The websiteId alone picks the site, and the server checks on every call
+ * that this login may see it: a deleted site, or one this login lost, still
+ * ends in ACCESS_DENIED.
  */
 export async function resolveSite(
   ctx: CommandContext,
   session: Session,
   flags: TargetFlags,
-  { fresh = false } = {},
-): Promise<{ orgId: string; site: Site }> {
+  options: ResolveOptions = {},
+): Promise<{ orgId: string; site: Site; fastDefault: boolean }> {
   const orgId = await resolveOrg(ctx, session, flags.org);
-  const wanted = flags.site ?? session.profile.defaultSiteId ?? null;
-  // Writes need current domain assignments. Even reads must recheck an
-  // implicit single-site choice in case another site was added elsewhere.
-  const refresh = fresh || !wanted;
-  const cached = refresh ? undefined : ctx.shell?.sites.get(orgId);
-  let list =
-    cached ?? (await listSites(ctx, session, orgId, { fresh: refresh }));
-  let site = matchSite(list, wanted);
-  // A site may have been added in another terminal or the dashboard.
-  if (!site && cached) {
-    list = await listSites(ctx, session, orgId, { fresh: true });
-    site = matchSite(list, wanted);
-  }
-  if (site) {
+  const found = (site: Site, fastDefault = false) => {
     ctx.resolved.siteId = site.websiteId;
-    return { orgId, site };
+    return { orgId, site, fastDefault };
+  };
+  const { defaultOrgId, defaultSiteId, defaultSiteDomain } = session.profile;
+  if (
+    options.fastDefault === true &&
+    !options.fresh &&
+    flags.site === undefined &&
+    orgId === defaultOrgId &&
+    defaultSiteId &&
+    defaultSiteDomain
+  )
+    return found(
+      {
+        websiteId: defaultSiteId,
+        domain: defaultSiteDomain,
+        siteType: "",
+        dashboardUrl: null,
+      },
+      true,
+    );
+  const wanted = flags.site ?? defaultSiteId ?? null;
+  // A cached match is useful for reads. Refresh on a miss or an implicit
+  // single-site choice, since other sites may have appeared in the meantime.
+  if (!options.fresh && wanted) {
+    const cached = ctx.shell?.sites.get(orgId);
+    const site = cached && matchSite(cached.sites, wanted);
+    if (site) return found(site);
   }
-  const { sites, truncated } = list;
+  let match: Site | undefined;
+  const { sites, truncated } = await listSites(ctx, session, orgId, (page) => {
+    if (!wanted) return true;
+    match = matchSite(page, wanted);
+    return match !== undefined;
+  });
+  if (match) return found(match);
   if (!wanted) {
+    // A truncated list may hide other sites.
+    if (sites.length === 1 && !truncated) return found(sites[0]!);
     const none = sites.length === 0 && !truncated;
     throw new CliError(
       none ? "CUSTOMER_ACTION_REQUIRED" : "INVALID_ARGUMENT",
@@ -179,18 +241,11 @@ export async function resolveSite(
   }
   if (!flags.site)
     // The saved default came from `crisper sites use` in another organization.
-    throw new CliError(
-      "INVALID_ARGUMENT",
-      "Your saved website belongs to a different organization.",
-      {
-        exit: EXIT.usage,
-        next: "Pass --site, or run `crisper sites use <domain>` for this organization.",
-      },
-    );
+    throw wrongOrgError();
   throw new CliError(
     "ACCESS_DENIED",
     truncated
-      ? "That website isn't in the first 100 sites Crisper listed for this organization."
+      ? `That website isn't in the first ${sites.length} sites Crisper listed for this organization.`
       : "That website isn't in this organization.",
     {
       exit: EXIT.denied,
@@ -199,9 +254,7 @@ export async function resolveSite(
   );
 }
 
-function matchSite({ sites, truncated }: SiteList, wanted: string | null) {
-  // A truncated list may hide other sites, so "the only one" can't be trusted.
-  if (!wanted) return sites.length === 1 && !truncated ? sites[0] : undefined;
+function matchSite(sites: Site[], wanted: string) {
   const byId = sites.find((s) => s.websiteId === wanted);
   if (byId) return byId;
   const domain = normalizeDomain(wanted);

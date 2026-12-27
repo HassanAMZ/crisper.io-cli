@@ -5,7 +5,12 @@ import { safeScript, safeText, shellArg, table } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
 import { type CommandContext } from "./context.js";
-import { type TargetFlags, resolveSite } from "./target.js";
+import {
+  type ResolveOptions,
+  type TargetFlags,
+  assertFastDefaultOrg,
+  resolveSite,
+} from "./target.js";
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 /** An ISO time from the server as `2026-11-05 21:08 UTC`; anything else (a plain date) as sent. */
@@ -20,26 +25,33 @@ export const utcMinute = (v: unknown) => {
 /** `trial_ending` → `trial ending`; other statuses print as sent. */
 export const humanStatus = (v: unknown) => str(v)?.replace(/_/g, " ") ?? null;
 
+/**
+ * Resolve the site, then call one of its tools. `fastDefault` is chosen per
+ * command, never assumed: cancel_billing comes through here, and check_dns
+ * and get_install_snippet are reads that still change something on the server.
+ */
 async function siteCall(
   ctx: CommandContext,
   session: Session,
   flags: TargetFlags,
   tool: string,
   args: Record<string, unknown> = {},
-  write = false,
+  options: ResolveOptions = {},
 ) {
-  const { orgId, site } = await resolveSite(ctx, session, flags, {
-    // The read-only cancellation preview pins the site for the final write.
-    fresh: write || tool === "cancel_billing",
+  const resolved = await resolveSite(ctx, session, flags, {
+    ...options,
+    fresh: !options.fastDefault,
   });
+  const { orgId, site } = resolved;
   const { data } = await callTool(
     session,
     ctx.config.origin,
     tool,
     { websiteId: site.websiteId, ...args },
     ctx.fetcher,
-    { write, signal: ctx.signal },
+    { signal: ctx.signal },
   );
+  assertFastDefaultOrg(resolved, data);
   return { orgId, site, d: record(data), data };
 }
 
@@ -104,6 +116,8 @@ export async function dnsRecords(
     session,
     flags,
     "get_dns_records",
+    {},
+    { fastDefault: true },
   );
   const records = Array.isArray(d.records) ? d.records : [];
   if (
@@ -160,7 +174,14 @@ export async function installCheck(
   session: Session,
   flags: TargetFlags,
 ) {
-  const { d, data } = await siteCall(ctx, session, flags, "check_install");
+  const { d, data } = await siteCall(
+    ctx,
+    session,
+    flags,
+    "check_install",
+    {},
+    { fastDefault: true },
+  );
   if (d.sourceStatus !== "found")
     throw withData(
       new CliError(
@@ -268,6 +289,8 @@ export async function installGuide(
     session,
     flags,
     "get_installation_guide",
+    {},
+    { fastDefault: true },
   );
   const url = str(d.url);
   await openIfAsked(ctx, url, flags.open);
@@ -322,6 +345,7 @@ export async function eventsList(
       ...(event ? { event } : {}),
       limit,
     },
+    { fastDefault: true },
   );
   return {
     data,
@@ -408,7 +432,10 @@ export async function eventsVerify(
       { exit: EXIT.usage },
     );
 
-  const { site } = await resolveSite(ctx, session, flags);
+  const resolved = await resolveSite(ctx, session, flags, {
+    fastDefault: true,
+  });
+  const { site } = resolved;
   const label = event === "Purchase" ? "purchase" : "lead";
   const interrupted = () =>
     new CliError("INTERRUPTED", "Stopped waiting.", { exit: EXIT.interrupted });
@@ -449,6 +476,7 @@ export async function eventsVerify(
         { signal: ctx.signal },
       );
       if (ctx.signal.aborted) throw interrupted();
+      assertFastDefaultOrg(resolved, data);
       last = data;
       lastError = null;
       const d = record(data);
@@ -557,6 +585,7 @@ export async function integrationsList(
     flags,
     "list_integrations",
     flags.scope ? { scope: flags.scope } : {},
+    { fastDefault: true },
   );
   return {
     data,
@@ -611,6 +640,8 @@ export async function integrationsLink(
     session,
     flags,
     "get_integration_setup_link",
+    {},
+    { fastDefault: true },
   );
   const url = str(d.url);
   await openIfAsked(ctx, url, flags.open);
@@ -828,6 +859,8 @@ export async function billingStatus(
     session,
     flags,
     "get_billing_status",
+    {},
+    { fastDefault: true },
   );
   const end =
     typeof d.currentPeriodEnd === "number"
@@ -862,6 +895,8 @@ export async function billingLink(
     session,
     flags,
     "get_billing_link",
+    {},
+    { fastDefault: true },
   );
   const url = str(d.url);
   await openIfAsked(ctx, url, flags.open);

@@ -86,7 +86,7 @@ describe("streaming logs export", () => {
       writer: { out: () => {}, err: () => {} },
       sleep: async () => controller.abort(),
     };
-    return logsExport(ctx as CommandContext, {} as Session, {
+    return logsExport(ctx as CommandContext, { profile: { defaultOrgId: null } } as Session, {
       org: "o",
       site: "w",
       since: "7d",
