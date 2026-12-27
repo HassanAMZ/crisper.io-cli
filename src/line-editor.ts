@@ -369,16 +369,14 @@ export function readLine(
 
     const finish = (value: string | null, disconnected = false) => {
       if (burst) clearImmediate(burst);
-      try {
-        // Leave the typed line on screen, drop the suggestions under it.
-        const line = render(
-          value && value !== "\u0003" ? value : state.text,
-          [],
-        );
-        writeTerminal(output, drawn.newRow ? line : `${line}\n`, disconnected);
-      } finally {
-        release();
-      }
+      // Leave raw mode before final write so tcsetattr(TCSADRAIN) never stalls on a slow PTY.
+      release();
+      // Leave the typed line on screen, drop the suggestions under it.
+      const line = render(
+        value && value !== "\u0003" ? value : state.text,
+        [],
+      );
+      writeTerminal(output, drawn.newRow ? line : `${line}\n`, disconnected);
       resolve(value);
     };
     const onData = (chunk: string) => {

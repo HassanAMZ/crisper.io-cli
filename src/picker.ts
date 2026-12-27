@@ -162,11 +162,9 @@ export function pick(
       draw();
     };
     const finish = (value: string | null, disconnected = false) => {
-      try {
-        writeTerminal(output, `${cleared()}\u001b[?25h`, disconnected);
-      } finally {
-        release();
-      }
+      // Leave raw mode before final cleanup write so tcsetattr(TCSADRAIN) never stalls.
+      release();
+      writeTerminal(output, `${cleared()}\u001b[?25h`, disconnected);
       resolve(value);
     };
     const release = readRaw(input, onData, () => finish(null, true));

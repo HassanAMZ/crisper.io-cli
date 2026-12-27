@@ -72,11 +72,10 @@ export const terminal: Prompter = {
       let partial = "";
       let partialAt = 0;
       const done = (result: string | null, disconnected = false) => {
-        try {
-          writeTerminal(process.stderr, "\n", disconnected);
-        } finally {
-          release();
-        }
+        // Leave raw mode before writing the trailing newline so tcsetattr(TCSADRAIN)
+        // never blocks on an un-drained PTY output buffer.
+        release();
+        writeTerminal(process.stderr, "\n", disconnected);
         if (result === null)
           reject(
             new CliError("INTERRUPTED", "Cancelled.", {
