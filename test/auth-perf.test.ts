@@ -465,6 +465,84 @@ describe("credential writer lock", () => {
     expect(work).not.toHaveBeenCalled();
     expect(await readFile(lock, "utf8")).toBe("busy");
   });
+
+  it("throws persistent EACCES promptly instead of waiting 65 s for CONFLICT", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    vi.mocked(open).mockRejectedValue(fsError("EACCES"));
+    let clock = 0;
+    const slept: number[] = [];
+    await expect(
+      withLock(
+        lock,
+        async () => "never",
+        async (ms) => {
+          slept.push(ms);
+          clock += ms;
+        },
+        () => clock,
+      ),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    expect(clock).toBeGreaterThan(1_500);
+    expect(clock).toBeLessThan(3_000);
+    expect(slept.length).toBeGreaterThan(0);
+  });
+
+  it("does not delete a successor lock when writeFile fails after takeover", async () => {
+    const dir = await folder();
+    const lock = join(dir, "config.lock");
+    const { open: realOpen } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    vi.mocked(open).mockImplementationOnce(async (path, flags, mode) => {
+      const handle = await realOpen(path, flags, mode);
+      return Object.assign(Object.create(handle), {
+        writeFile: async () => {
+          // Simulate a successor replacing the lock file before writeFile fails.
+          await rm(lock, { force: true });
+          await writeFile(lock, "99999:successor");
+          throw fsError("ENOSPC");
+        },
+        stat: () => handle.stat(),
+        close: () => handle.close(),
+      });
+    });
+    await expect(withLock(lock, async () => "never")).rejects.toMatchObject({
+      code: "ENOSPC",
+    });
+    expect(await readFile(lock, "utf8")).toBe("99999:successor");
+  });
+
+  it("does not overwrite a fresher refreshed token with a delayed Keychain read", async () => {
+    const deps = await fixture(async () => rotated(), Date.now() + 3600_000);
+    const session = await loadSession(deps);
+    let releaseVerify!: () => void;
+    let verifyEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      verifyEntered = resolve;
+    });
+    const originalRead = deps.configs.read.bind(deps.configs);
+    let paused = false;
+    deps.configs.read = async () => {
+      const value = await originalRead();
+      if (!paused) {
+        paused = true;
+        verifyEntered();
+        await new Promise<void>((resolve) => {
+          releaseVerify = resolve;
+        });
+      }
+      return value;
+    };
+    const slowRead = session.accessToken();
+    await entered;
+    const forced = await session.accessToken({ forceRefresh: true });
+    expect(forced).toBe("at2");
+    releaseVerify();
+    expect(await slowRead).toBe("at2");
+    expect(await session.accessToken()).toBe("at2");
+  });
 });
 
 function dropped(status: number, error: Error) {

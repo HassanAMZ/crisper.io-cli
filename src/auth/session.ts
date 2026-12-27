@@ -450,13 +450,15 @@ export async function loadSession(deps: SessionDeps): Promise<Session> {
           signal?.throwIfAborted();
           if (cachedToken) return cachedToken;
         }
+        const readExpiresAt = profile.expiresAt;
         const stored = await readAccess();
-        // Never pair a delayed Keychain result with the tag of a later logout.
+        // Never pair a delayed Keychain result with a later logout or refresh.
         const current = stored && (await verifyCached());
         signal?.throwIfAborted();
         if (signedOut) throw authRequired();
         if (refreshing) return raceSignal(refreshing, signal);
-        if (stored && current) {
+        if (cachedToken) return cachedToken;
+        if (stored && current && profile.expiresAt === readExpiresAt) {
           cachedToken = stored;
           return stored;
         }

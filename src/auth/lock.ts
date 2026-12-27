@@ -26,6 +26,8 @@ import { abortableSleep } from "./device.js";
 const STALE_MS = 60_000;
 const HARD_STALE_MS = 10 * 60_000;
 const WAIT_MS = STALE_MS + 5_000;
+/** Permanent permission errors (e.g. read-only config dir) fail promptly instead of waiting 65 s. */
+const TRANSIENT_WAIT_MS = 1_500;
 
 const TRANSIENT_FS = new Set(["EPERM", "EACCES", "EBUSY"]);
 const activeHolders = new Set<string>();
@@ -130,6 +132,8 @@ export async function withLock<T>(
   let delay = 5;
   let observed: string | undefined;
   let since = start;
+  let transientSince: number | null = null;
+  let transientError: unknown;
   while (true) {
     signal?.throwIfAborted();
     if (observed && retry) {
@@ -147,15 +151,25 @@ export async function withLock<T>(
         await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
         continue;
       }
-      if (code && TRANSIENT_FS.has(code)) transient = true;
-      else if (code !== "EEXIST") throw error;
+      if (code && TRANSIENT_FS.has(code)) {
+        transient = true;
+        transientError = error;
+      } else if (code !== "EEXIST") throw error;
     }
     if (handle) {
       try {
         await handle.writeFile(holder);
       } catch (error) {
+        let mine = false;
+        try {
+          const own = await handle.stat();
+          const onDisk = await stat(lockPath);
+          mine = own.ino === onDisk.ino && own.dev === onDisk.dev;
+        } catch {
+          mine = false;
+        }
         await handle.close().catch(() => {});
-        await rm(lockPath, { force: true }).catch(() => {});
+        if (mine) await rm(lockPath, { force: true }).catch(() => {});
         throw error;
       }
       await handle.close();
@@ -167,12 +181,15 @@ export async function withLock<T>(
           if (error.code === "ENOENT") return null;
           if (error.code && TRANSIENT_FS.has(error.code)) {
             transient = true;
+            transientError = error;
             return undefined;
           }
           throw error;
         },
       );
       if (info === null) {
+        transientSince = null;
+        transientError = undefined;
         // A dangling symlink causes open("wx") -> EEXIST and stat -> ENOENT.
         const link = await lstat(lockPath).catch(() => null);
         if (link?.isSymbolicLink()) {
@@ -181,6 +198,8 @@ export async function withLock<T>(
         continue;
       }
       if (info) {
+        transientSince = null;
+        transientError = undefined;
         const generation = identity(info);
         if (observed !== generation) {
           observed = generation;
@@ -202,6 +221,10 @@ export async function withLock<T>(
         )
           continue;
       }
+    }
+    if (transient) {
+      transientSince ??= now();
+      if (now() - transientSince > TRANSIENT_WAIT_MS) throw transientError;
     }
     if (now() - start > WAIT_MS)
       throw new CliError(
