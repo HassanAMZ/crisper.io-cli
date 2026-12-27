@@ -1,6 +1,14 @@
-import { getEventListeners } from "node:events";
-import type { UnderlyingSource } from "node:stream/web";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { getEventListeners, once } from "node:events";
+import { createServer } from "node:http";
+import { json } from "node:stream/consumers";
+import {
+  ReadableStreamDefaultReader,
+  TransformStream,
+  type UnderlyingSource,
+} from "node:stream/web";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { Session } from "../src/auth/session.js";
 import { callTool, closeConnections } from "../src/mcp/client.js";
@@ -157,6 +165,123 @@ describe("Streamable HTTP", () => {
     expect((await call(fetcher)).data).toEqual({ text: "café" });
     expect(cancel).toHaveBeenCalledOnce();
   });
+
+  it.each(["\r", "\n", "\r\n"])(
+    "accepts a byte-split BOM, batch and final blank line with %j endings",
+    async (eol) => {
+      const cancel = vi.spyOn(ReadableStreamDefaultReader.prototype, "cancel");
+      const fetcher = server(({ method, id }) => {
+        if (method !== "tools/call") return;
+        const payload = [
+          '\uFEFFdata: [{"jsonrpc":"2.0","id":0,"result":{}},',
+          "id: ignored",
+          `data: ${JSON.stringify(success(id))}]`,
+          "",
+          "",
+        ].join(eol);
+        return events({
+          start(c) {
+            for (const byte of Buffer.from(payload))
+              c.enqueue(Uint8Array.of(byte));
+            c.close();
+          },
+        });
+      });
+      expect((await call(fetcher)).data).toEqual({ ok: true });
+      expect(cancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["", "\n", "\r", "\r\n"])(
+    "rejects a complete JSON result without a blank SSE line (suffix %j)",
+    async (suffix) => {
+      const fetcher = server(({ method, id }) => {
+        if (method !== "tools/call") return;
+        return events({
+          start(c) {
+            c.enqueue(
+              Buffer.from(`data: ${JSON.stringify(success(id))}${suffix}`),
+            );
+            c.close();
+          },
+        });
+      });
+      await expect(call(fetcher)).rejects.toMatchObject({
+        code: "NETWORK_ERROR",
+      });
+    },
+  );
+
+  it.each([0, 1])(
+    "interrupts only waiter %i while sharing initialize",
+    async (index) => {
+      const controllers = [new AbortController(), new AbortController()];
+      const posts: string[] = [];
+      let finish!: () => void;
+      let handshake!: AbortSignal;
+      const fetcher = server(({ method, id }, init) => {
+        posts.push(method);
+        if (method === "initialize") {
+          handshake = init.signal!;
+          return new Promise<Response>((resolve) => {
+            finish = () =>
+              resolve(Response.json({ jsonrpc: "2.0", id, result: {} }));
+          });
+        }
+      });
+      const calls = controllers.map(({ signal }) => call(fetcher, { signal }));
+      await new Promise((resolve) => setImmediate(resolve));
+      controllers[index]!.abort();
+      // The interrupted call must settle before initialize is allowed to finish.
+      await expect(calls[index]).rejects.toMatchObject({ code: "INTERRUPTED" });
+      expect(handshake.aborted).toBe(false);
+      expect(
+        getEventListeners(controllers[index]!.signal, "abort"),
+      ).toHaveLength(0);
+      finish();
+      await expect(calls[1 - index]).resolves.toMatchObject({
+        data: { ok: true },
+      });
+      await call(fetcher);
+      expect(posts).toEqual([
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "tools/call",
+      ]);
+      for (const { signal } of controllers)
+        expect(getEventListeners(signal, "abort")).toHaveLength(0);
+    },
+  );
+
+  it.each(["abort all", "close"])(
+    "cancels a pending handshake on %s and lets the next call reopen",
+    async (action) => {
+      let handshake!: AbortSignal;
+      const fetcher = server(({ method }, init) => {
+        if (method === "initialize") {
+          handshake = init.signal!;
+          return new Promise<Response>(() => {});
+        }
+      });
+      const controllers = [new AbortController(), new AbortController()];
+      const calls = controllers.map(({ signal }) =>
+        expect(call(fetcher, { signal })).rejects.toMatchObject({
+          code: "INTERRUPTED",
+        }),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      if (action === "close") await closeConnections();
+      else for (const controller of controllers) controller.abort();
+      await Promise.all(calls);
+      expect(handshake.aborted).toBe(true);
+      for (const { signal } of controllers)
+        expect(getEventListeners(signal, "abort")).toHaveLength(0);
+      await expect(call(server(() => undefined))).resolves.toMatchObject({
+        data: { ok: true },
+      });
+    },
+  );
 
   it.each(["eof", "error"])(
     "fails immediately on mid-event %s",
@@ -383,4 +508,169 @@ describe("Streamable HTTP", () => {
       code: "WRITE_UNCONFIRMED",
     });
   });
+});
+
+describe("SDK StreamableHTTPServerTransport over HTTP", () => {
+  const large = "x".repeat(134 * 1024);
+
+  async function listen({
+    stateful = false,
+    enableJsonResponse = false,
+    fault,
+  }: {
+    stateful?: boolean;
+    enableJsonResponse?: boolean;
+    fault?: "html" | "invalid-json" | "drop";
+  } = {}) {
+    const servers: McpServer[] = [];
+    const sessions: (string | string[] | undefined)[] = [];
+    const methods: string[] = [];
+    let transport: StreamableHTTPServerTransport | undefined;
+    const http = createServer(async (req, res) => {
+      try {
+        const rpc = (await json(req)) as Request;
+        methods.push(rpc.method);
+        sessions.push(req.headers["mcp-session-id"]);
+        // Simulate a broken upstream after a real SDK handshake.
+        if (rpc.method === "tools/call" && fault) {
+          if (fault === "drop") {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write('data: {"private":', () =>
+              setImmediate(() => res.destroy()),
+            );
+          } else {
+            res.writeHead(200, {
+              "content-type":
+                fault === "html" ? "text/html" : "application/json",
+            });
+            res.end("<html>private upstream details</html>");
+          }
+          return;
+        }
+        // Stateless SDK transports are single-use, including for notifications.
+        if (!stateful || !transport) {
+          const mcp = new McpServer({ name: "test", version: "1" });
+          servers.push(mcp);
+          mcp.registerTool("ping", {}, () => ({
+            content: [],
+            structuredContent: { ok: true },
+          }));
+          mcp.registerTool("large", {}, () => ({
+            content: [{ type: "text", text: large }],
+          }));
+          mcp.registerTool("fail", {}, () => ({
+            isError: true,
+            _meta: { "io.crisper/errorCode": "invalid_argument" },
+            content: [{ type: "text", text: "Choose another site." }],
+          }));
+          transport = new StreamableHTTPServerTransport({
+            enableJsonResponse,
+            ...(stateful ? { sessionIdGenerator: () => "sdk-session" } : {}),
+          });
+          await mcp.connect(transport);
+        }
+        await transport.handleRequest(req, res, rpc);
+      } catch (error) {
+        res.destroy(error as Error);
+      }
+    });
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    onTestFinished(async () => {
+      const closed = once(http, "close");
+      http.close();
+      http.closeAllConnections();
+      await closed;
+      await Promise.all(servers.map((mcp) => mcp.close()));
+    });
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No TCP port");
+    const url = `http://127.0.0.1:${address.port}`;
+    return {
+      methods,
+      sessions,
+      run: (name: string, write = false, fetcher = fetch) =>
+        callTool(session, url, name, {}, fetcher, { write, timeoutMs: 2000 }),
+    };
+  }
+
+  it("reads stateless JSON and maps SDK tool errors", async () => {
+    const { run, sessions } = await listen({ enableJsonResponse: true });
+    await expect(run("ping")).resolves.toMatchObject({ data: { ok: true } });
+    await expect(run("fail")).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      message: "Choose another site.",
+    });
+    expect(sessions).toEqual([undefined, undefined, undefined, undefined]);
+  });
+
+  it("reuses the negotiated session across streaming calls", async () => {
+    const { run, sessions, methods } = await listen({ stateful: true });
+    await expect(run("ping")).resolves.toMatchObject({ data: { ok: true } });
+    await expect(run("ping")).resolves.toMatchObject({ data: { ok: true } });
+    expect(methods).toEqual([
+      "initialize",
+      "notifications/initialized",
+      "tools/call",
+      "tools/call",
+    ]);
+    expect(sessions).toEqual([
+      undefined,
+      "sdk-session",
+      "sdk-session",
+      "sdk-session",
+    ]);
+  });
+
+  it("reads a large SDK SSE response in 256-byte chunks", async () => {
+    const { run } = await listen();
+    let chunks = 0;
+    const fragment: typeof fetch = async (url, init) => {
+      const response = await fetch(url, init);
+      if (
+        !response.headers.get("content-type")?.startsWith("text/event-stream")
+      )
+        return response;
+      // TCP can coalesce writes. Split the real SDK bytes at the reader boundary.
+      const body = response.body!.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(bytes, controller) {
+            for (let i = 0; i < bytes.length; i += 256) {
+              controller.enqueue(bytes.subarray(i, i + 256));
+              chunks++;
+            }
+          },
+        }),
+      );
+      return new Response(body, { headers: response.headers });
+    };
+    expect((await run("large", false, fragment)).data).toEqual({ text: large });
+    expect(chunks).toBeGreaterThan(512);
+  });
+
+  it.each(["html", "invalid-json", "drop"] as const)(
+    "sanitizes %s and never retries an unconfirmed write",
+    async (fault) => {
+      const { run, methods } = await listen({ fault });
+      await expect(run("ping")).rejects.toMatchObject(
+        fault === "drop"
+          ? { code: "NETWORK_ERROR", retryable: true }
+          : {
+              message:
+                fault === "html"
+                  ? "Unexpected MCP content type"
+                  : "Invalid JSON response",
+            },
+      );
+      await expect(run("ping", true)).rejects.toMatchObject({
+        code: "WRITE_UNCONFIRMED",
+        message: expect.not.stringContaining("private"),
+        exit: 8,
+        retryable: false,
+      });
+      expect(methods.filter((method) => method === "tools/call")).toHaveLength(
+        2,
+      );
+    },
+  );
 });

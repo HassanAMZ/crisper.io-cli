@@ -62,10 +62,19 @@ async function readEvents(
 ): Promise<Result> {
   const reader = response.body?.getReader();
   if (!reader) throw new NetworkError();
-  const cancel = () => void reader.cancel().catch(() => {});
+  let closed = false;
+  const markClosed = () => {
+    closed = true;
+  };
+  void reader.closed.then(markClosed, markClosed);
+  const cancel = () => {
+    if (!closed) void reader.cancel().catch(() => {});
+  };
   signal.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
-  let pending = "";
+  const endings = /\r\n|[\r\n]/g;
+  const fragments: string[] = [];
+  let skipLF = false;
   let data: string[] = [];
   let event = "";
   const handleLine = (line: string): Result | undefined => {
@@ -95,24 +104,30 @@ async function readEvents(
         throw new NetworkError();
       });
       if (done) throw new NetworkError();
-      pending += decoder.decode(value, { stream: true });
-      let start = 0;
-      for (let i = 0; i < pending.length; i++) {
-        const code = pending.charCodeAt(i);
-        if (code === 10) {
-          const result = handleLine(pending.slice(start, i));
-          if (result) return result;
-          start = i + 1;
-        } else if (code === 13) {
-          // Wait for the next chunk if \r is the last char so \r\n splits cleanly.
-          if (i + 1 === pending.length) break;
-          const result = handleLine(pending.slice(start, i));
-          if (result) return result;
-          if (pending.charCodeAt(i + 1) === 10) i++;
-          start = i + 1;
+      const chunk = decoder.decode(value, { stream: true });
+      if (!chunk) continue;
+      // A CR ends the line immediately, even at EOF or on an open stream.
+      // Only a following LF belongs to that same line ending.
+      let start = skipLF && chunk[0] === "\n" ? 1 : 0;
+      skipLF = chunk.endsWith("\r");
+      endings.lastIndex = start;
+      for (let match; (match = endings.exec(chunk));) {
+        fragments.push(chunk.slice(start, match.index));
+        const result = handleLine(fragments.join(""));
+        if (result) {
+          // Drain one already queued chunk (e.g. the LF after a split CR).
+          // Give reader.closed one microtask to report EOF, never wait for I/O.
+          if (!closed) {
+            void reader.read().catch(() => {});
+            await Promise.resolve();
+          }
+          return result;
         }
+        fragments.length = 0;
+        start = endings.lastIndex;
       }
-      pending = pending.slice(start);
+      // Never rescan or concatenate the prefix of a long, fragmented data line.
+      if (start < chunk.length) fragments.push(chunk.slice(start));
     }
   } finally {
     signal.removeEventListener("abort", cancel);

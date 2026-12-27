@@ -238,9 +238,16 @@ type Connection = {
 
 // Only session metadata survives a POST. Once opened, each subsequent call on
 // a reused connection supplies its own fetcher, abort signal and deadline.
-const connections = new Map<string, Promise<Connection>>();
+type Opening = {
+  controller: AbortController;
+  promise: Promise<Connection>;
+  waiters: number;
+};
+const connections = new Map<string, Opening | Connection>();
 
 export async function closeConnections() {
+  for (const entry of connections.values())
+    if ("controller" in entry) entry.controller.abort();
   connections.clear();
 }
 
@@ -291,6 +298,57 @@ async function openConnection(
   return { endpoint, headers: negotiated, nextId: 2 };
 }
 
+async function getConnection(
+  key: string,
+  origin: string,
+  token: string,
+  options: RequestOptions,
+): Promise<Connection> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  let opening = connections.get(key);
+  if (!opening) {
+    const controller = new AbortController();
+    opening = {
+      controller,
+      promise: openConnection(origin, token, {
+        ...options,
+        signal: controller.signal,
+      }),
+      waiters: 0,
+    };
+    connections.set(key, opening);
+  }
+  if ("endpoint" in opening) return opening;
+
+  // Each caller owns its wait. Only the last departing waiter can cancel
+  // an unfinished handshake, even if the first caller started it.
+  opening.waiters++;
+  let interrupt: (() => void) | undefined;
+  try {
+    const aborted =
+      signal &&
+      new Promise<never>((_, reject) => {
+        interrupt = () => reject(abortError());
+        signal.addEventListener("abort", interrupt, { once: true });
+        if (signal.aborted) interrupt();
+      });
+    const connection = await (aborted
+      ? Promise.race([opening.promise, aborted])
+      : opening.promise);
+    opening.controller.signal.throwIfAborted();
+    if (connections.get(key) === opening) connections.set(key, connection);
+    return connection;
+  } finally {
+    if (interrupt) signal?.removeEventListener("abort", interrupt);
+    opening.waiters--;
+    if (!opening.waiters && connections.get(key) === opening) {
+      connections.delete(key);
+      opening.controller.abort();
+    }
+  }
+}
+
 async function once(
   origin: string,
   token: string,
@@ -300,14 +358,10 @@ async function once(
   write: boolean,
 ): Promise<ToolResult> {
   const key = `${origin} ${token}`;
-  let opening = connections.get(key);
-  if (!opening) {
-    opening = openConnection(origin, token, options);
-    connections.set(key, opening);
-  }
+  const connection = await getConnection(key, origin, token, options);
+  options.signal?.throwIfAborted();
   let result: Record<string, unknown>;
   try {
-    const connection = await opening;
     ({ result } = await post(
       connection.endpoint,
       connection.headers,
@@ -328,7 +382,7 @@ async function once(
       throw new Error("Invalid MCP tool response");
   } catch (error) {
     // A late failure must not evict a newer session opened by another call.
-    if (connections.get(key) === opening) connections.delete(key);
+    if (connections.get(key) === connection) connections.delete(key);
     throw error;
   }
   if (!result.isError && result.structuredContent !== undefined)
