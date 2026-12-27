@@ -20,7 +20,7 @@ export const COMMAND_TOOLS: Record<string, readonly string[]> = {
   "key-events set-default": ["update_new_site_key_events"],
   "key-events apply": ["update_key_events_for_sites"],
   "logs resend-options": ["get_resend_options"],
-  "logs resend": ["resend_event"],
+  "logs resend": ["resend_event", "resend_events_batch"],
   login: ["get_connection"],
   logout: [],
   "auth status": [],
