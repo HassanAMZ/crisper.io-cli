@@ -122,7 +122,12 @@ export async function login(
           start,
           signal: ctx.signal,
         },
-        { fetcher: ctx.fetcher, now: ctx.now, signal: ctx.signal },
+        {
+          fetcher: ctx.fetcher,
+          now: ctx.now,
+          signal: ctx.signal,
+          sleep: ctx.sleep,
+        },
       ),
     "Waiting for you to approve in the browser…",
     "Approved",

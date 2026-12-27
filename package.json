@@ -21,7 +21,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json --incremental --tsBuildInfoFile node_modules/.cache/tsc/tsconfig.tsbuildinfo",
     "test": "vitest run",
     "test:parity": "CRISPER_PARITY_LIVE=1 vitest run test/parity.test.ts",
     "check:public": "node scripts/check-public.mjs",

@@ -248,7 +248,7 @@ function harness() {
   };
 }
 
-// Device polling sleeps are real but short (interval 1 s); keep the suite quick.
+// Device polling uses the injected instant sleep from harness().
 describe("crisper (command contract)", () => {
   let h: ReturnType<typeof harness>;
   beforeEach(async () => {
