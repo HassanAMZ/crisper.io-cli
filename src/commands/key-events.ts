@@ -60,7 +60,9 @@ export async function keyEventsCommand(
   if (ORG_OPERATIONS.includes(operation))
     input.orgId = await resolveOrg(ctx, session, flags.org);
   else
-    input.websiteId = (await resolveSite(ctx, session, flags)).site.websiteId;
+    input.websiteId = (
+      await resolveSite(ctx, session, flags, { fresh: write })
+    ).site.websiteId;
   if (operation === "apply") {
     if (flags.sites) {
       // Bulk changes use the current domain assignments.

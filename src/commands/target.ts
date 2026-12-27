@@ -103,13 +103,16 @@ export async function resolveSite(
   ctx: CommandContext,
   session: Session,
   flags: TargetFlags,
+  { fresh = false } = {},
 ): Promise<{ orgId: string; site: Site }> {
   const orgId = await resolveOrg(ctx, session, flags.org);
   const wanted = flags.site ?? session.profile.defaultSiteId ?? null;
-  // Without an explicit or saved site, never trust a cached single-site list:
-  // another site may have been added elsewhere ("never a guess").
-  const cached = wanted ? ctx.shell?.sites.get(orgId) : undefined;
-  let list = cached ?? (await listSites(ctx, session, orgId, { fresh: !wanted }));
+  // Writes need current domain assignments. Even reads must recheck an
+  // implicit single-site choice in case another site was added elsewhere.
+  const refresh = fresh || !wanted;
+  const cached = refresh ? undefined : ctx.shell?.sites.get(orgId);
+  let list =
+    cached ?? (await listSites(ctx, session, orgId, { fresh: refresh }));
   let site = matchSite(list, wanted);
   // A site may have been added in another terminal or the dashboard.
   if (!site && cached) {

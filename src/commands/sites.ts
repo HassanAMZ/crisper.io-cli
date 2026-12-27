@@ -81,10 +81,10 @@ export async function sitesUse(
   let orgId: string;
   let site: Site;
   if (flags.site) {
-    ({ orgId, site } = await resolveSite(ctx, session, flags));
+    ({ orgId, site } = await resolveSite(ctx, session, flags, { fresh: true }));
   } else {
     orgId = await resolveOrg(ctx, session, flags.org);
-    const { sites } = await listSites(ctx, session, orgId);
+    const { sites } = await listSites(ctx, session, orgId, { fresh: true });
     if (sites.length === 0)
       throw new CliError(
         "CUSTOMER_ACTION_REQUIRED",

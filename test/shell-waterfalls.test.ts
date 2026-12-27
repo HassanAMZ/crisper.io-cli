@@ -55,6 +55,9 @@ async function fixture(defaultOrgId: string | null = orgId) {
   const get = vi.spyOn(secrets, "get");
   const close = vi.spyOn(StreamableHTTPClientTransport.prototype, "close");
   const calls: string[] = [];
+  const targets: string[] = [];
+  const secret = vi.fn(async () => "{}");
+  const stdin = vi.fn(async () => "{");
   const timed: string[] = [];
   const output: string[] = [];
   const writer = { out: (s: string) => output.push(s), err: () => {} };
@@ -75,8 +78,8 @@ async function fixture(defaultOrgId: string | null = orgId) {
     now: () => clock,
     prompter: {
       choose: async () => "id0",
-      stdin: async () => "{",
-      secret: async () => "{",
+      stdin,
+      secret,
       ask: async () => "",
     },
     fetcher: async (url, init) => {
@@ -103,6 +106,7 @@ async function fixture(defaultOrgId: string | null = orgId) {
           serverInfo: { name: "fake", version: "1" },
         });
       const args = rpc.params.arguments;
+      if (args.websiteId) targets.push(args.websiteId);
       if (name === "get_site_setup") {
         if (state.interrupt) {
           state.interrupt.abort();
@@ -126,6 +130,15 @@ async function fixture(defaultOrgId: string | null = orgId) {
         get_connection: { organizations: [{ orgId }] },
         list_sites: { sites: args.orgId === other ? [site(1)] : state.sites },
         create_site: site(0),
+        update_site_settings: { status: "updated" },
+        update_alert_settings: { status: "updated" },
+        resend_event: { status: "accepted_or_already_observed" },
+        update_key_events: { status: "updated" },
+        connect_integration: { status: "connected" },
+        update_integration: { status: "updated" },
+        cancel_billing: args.confirmation
+          ? { status: "cancel_requested" }
+          : { status: "confirmation_required", confirmation: "preview" },
         update_key_events_for_sites: { status: "updated" },
       };
       return reply({ content: [], structuredContent: data[name] ?? {} });
@@ -140,6 +153,9 @@ async function fixture(defaultOrgId: string | null = orgId) {
     ...runner,
     get,
     calls,
+    targets,
+    secret,
+    stdin,
     closeSpy: close,
     state,
     timed,
@@ -167,6 +183,36 @@ it("uses one handshake, one site list and one credential read in ten commands", 
   await h.close();
   expect(h.closeSpy).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  ["settings", "update"],
+  ["alerts", "update"],
+  ["logs", "resend", "--log", "a", "--integration", "b"],
+  ["key-events", "update", "--events", "Purchase"],
+  ["integrations", "connect", "--integration", "b"],
+  ["integrations", "update", "--integration", "b"],
+  ["billing", "cancel"],
+])(
+  "refreshes a reassigned domain for %s %s and caches it for reads",
+  async (...argv) => {
+    const h = await fixture();
+    const target = ["--site", site(0).domain];
+    const read = [...status, ...target];
+    expect(await h.run(read)).toBe(0);
+    expect(await h.run(read)).toBe(0);
+    expect(h.count("list_sites")).toBe(1);
+    expect(h.targets).toEqual(["id0", "id0"]);
+    h.targets.length = 0;
+    h.state.sites = [{ ...site(1), domain: site(0).domain }];
+    expect(await h.run([...argv, ...target, "--yes"])).toBe(0);
+    expect(h.count("list_sites")).toBe(2);
+    // Cancellation previews and confirms against the same refreshed ID.
+    expect(h.targets).toEqual(argv[0] === "billing" ? ["id1", "id1"] : ["id1"]);
+    expect(await h.run(read)).toBe(0);
+    expect(h.count("list_sites")).toBe(2);
+    expect(h.targets.at(-1)).toBe("id1");
+  },
+);
 
 it("uses the current fetcher and signal and detaches SDK listeners after each command", async () => {
   const h = await fixture();
@@ -263,13 +309,49 @@ it("rejects local input before looking up organizations or sites", async () => {
     ["logs", "stats", "--until", "bad date"],
     ["key-events", "update"],
     ["key-events", "update", "--events", ""],
-    ["settings", "update", "--input-stdin"],
-    ["alerts", "update", "--input-stdin"],
     ["logs", "resend-options", "--log", "a", "--at", "bad"],
     ["logs", "resend", "--log", "a", "--integration", ""],
     ["integrations", "connect", "--platform", "ga4", "--pixel", "123"],
   ])
     expect(await h.once(argv)).toBe(2);
+  expect(h.calls).toEqual([]);
+});
+
+it.each(["settings", "alerts"])(
+  "rejects malformed %s JSON from stdin without any POSTs",
+  async (group) => {
+    const h = await fixture(null);
+    expect(await h.once([group, "update", "--input-stdin"])).toBe(2);
+    expect(h.stdin).toHaveBeenCalledOnce();
+    expect(h.calls).toEqual([]);
+    expect(h.secret).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects an unknown site before prompting for settings JSON", async () => {
+  const h = await fixture();
+  expect(await h.run(status)).toBe(0);
+  h.state.sites = [];
+  expect(await h.run(["settings", "update", "--site", site(0).domain])).toBe(4);
+  expect(h.count("list_sites")).toBe(2);
+  expect(h.secret).not.toHaveBeenCalled();
+  expect(h.count("update_site_settings")).toBe(0);
+});
+
+it.each([
+  ["--integration", ""],
+  ["--integration", "  "],
+  ["--pixel", ""],
+  ["--pixel", "  "],
+])("explains a blank %s value %j before any POSTs", async (flag, value) => {
+  const h = await fixture(null);
+  expect(await h.once(["integrations", "connect", flag, value, "--json"])).toBe(
+    2,
+  );
+  expect(JSON.parse(h.output.at(-1)!).error).toMatchObject({
+    code: "INVALID_ARGUMENT",
+    message: `${flag} cannot be blank.`,
+  });
   expect(h.calls).toEqual([]);
 });
 
@@ -293,15 +375,21 @@ it("resolves 500 mixed sites in order and sends their IDs", async () => {
     ]),
   ).toBe(0);
   expect(h.state.applied).toEqual(expected);
-  // Measure only matching, excluding the SDK, disk and test assertions.
-  const samples = Array.from({ length: 5 }, () => {
-    const start = performance.now();
-    const result = matchSiteIds(sites, wanted);
-    const elapsed = performance.now() - start;
-    expect(result).toEqual(expected);
-    return elapsed;
-  });
-  expect(samples.sort((a, b) => a - b)[2]).toBeLessThan(50);
+  // Bound work independently of runner speed: no per-selector scans.
+  let reads = 0;
+  const counted = sites.map((s) => ({
+    ...s,
+    get domain() {
+      reads++;
+      return s.domain;
+    },
+    get websiteId() {
+      reads++;
+      return s.websiteId;
+    },
+  }));
+  expect(matchSiteIds(counted, wanted)).toEqual(expected);
+  expect(reads).toBeLessThanOrEqual(4 * sites.length + wanted.length);
 });
 
 it("blocks cached shell token reuse after an external logout mid-command", async () => {
