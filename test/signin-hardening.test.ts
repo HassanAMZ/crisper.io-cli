@@ -87,7 +87,6 @@ async function runCli(
     const { run } = createProgram({
       context,
       writer,
-      argv,
       signal: controller.signal,
     });
     const code = await run(argv);
@@ -242,7 +241,7 @@ describe("bare `crisper --json`", () => {
   it("names the commands instead of commander's internal (outputHelp)", async () => {
     const out: string[] = [];
     const writer: Writer = { out: (s) => out.push(s), err: () => {} };
-    const { run } = createProgram({ writer, argv: ["--json"] });
+    const { run } = createProgram({ writer });
     expect(await run(["--json"])).toBe(2);
     const env = JSON.parse(out.at(-1)!);
     expect(env.error.code).toBe("INVALID_ARGUMENT");

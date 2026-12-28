@@ -160,7 +160,7 @@ function harness() {
       out.length = 0;
       err.length = 0;
       calls.length = 0;
-      return createProgram({ context, writer, argv }).run(argv);
+      return createProgram({ context, writer }).run(argv);
     },
   };
 }

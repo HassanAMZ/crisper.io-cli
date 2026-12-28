@@ -1,14 +1,11 @@
 import { CliError, EXIT } from "../errors.js";
 import { record } from "../record.js";
 import {
-  OAUTH_TIMEOUT_MS,
   oauthJson,
   oauthSignal,
   type TokenSet,
   tokenSetFrom,
 } from "./device.js";
-
-export { OAUTH_TIMEOUT_MS };
 
 const form = (fields: Record<string, string>) =>
   new URLSearchParams(fields).toString();

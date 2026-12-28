@@ -103,22 +103,26 @@ const ctxOf = (
   configs: ConfigStore,
   secrets: MemoryStore,
   fetcher: typeof fetch,
-): CommandContext =>
-  ({
-    config,
-    mode: "json",
-    writer: { out: () => {}, err: () => {} },
-    secrets,
-    configs,
-    fetcher,
-    interactive: false,
-    openBrowser: async () => {},
-    signal: new AbortController().signal,
-    now: () => Date.now(),
-    prompter: {} as never,
-    sleep: async () => {},
-    resolved: {},
-  }) as unknown as CommandContext;
+): CommandContext => ({
+  config,
+  mode: { json: true, color: false },
+  writer: { out: () => {}, err: () => {} },
+  secrets,
+  configs,
+  fetcher,
+  interactive: false,
+  openBrowser: async () => {},
+  signal: new AbortController().signal,
+  now: () => Date.now(),
+  prompter: {
+    ask: async () => "",
+    secret: async () => "",
+    stdin: async () => "",
+    choose: async () => null,
+  },
+  sleep: async () => {},
+  resolved: {},
+});
 
 describe("a login racing another login in the same folder (TASK-686 review round 2)", () => {
   it("a login the gate refuses never clears a newer sign-in made meanwhile", async () => {

@@ -215,7 +215,7 @@ function harness() {
   const run = async (...argv: string[]) => {
     out.length = 0;
     err.length = 0;
-    const { run } = createProgram({ context, writer, argv });
+    const { run } = createProgram({ context, writer });
     return run(argv);
   };
   return {

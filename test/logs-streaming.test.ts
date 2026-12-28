@@ -43,7 +43,7 @@ const first = {
 const second = { event: "Café", path: "/a\nb" };
 const csvFirst = `"12:34","Purchase","Web","ok","/a,""b""","search","cpc","-12.5","USD","a","1","e***","'+123","1.*"\n`;
 const csvSecond = '"","Café","","","/a\nb","","","","","","","","",""\n';
-const reply = (data: unknown) => ({ data, requestId: null });
+const reply = (data: unknown) => ({ data });
 const tool = vi.mocked(callTool);
 
 function exportHandle() {

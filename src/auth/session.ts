@@ -130,7 +130,6 @@ export async function saveSession(
       scope: args.tokens.scope,
       slot,
       subject: null,
-      email: null,
       // The server gives no account identity yet, so a new sign-in never
       // inherits the previous one's choice (it might be someone else).
       defaultOrgId: null,

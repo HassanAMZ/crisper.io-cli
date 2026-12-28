@@ -137,7 +137,6 @@ describe("Streamable HTTP", () => {
     });
     expect(await call(next, { signal: new AbortController().signal })).toEqual({
       data: { text: "one\ntwo" },
-      requestId: null,
     });
     expect(new Set(ids).size).toBe(3);
   });

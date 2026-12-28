@@ -2,10 +2,7 @@ import { CliError, EXIT } from "./errors.js";
 
 /** Reject selectors before loading a session, which can refresh over the network. */
 export function validateOrg(value: string | undefined) {
-  if (
-    value !== undefined &&
-    (!/^org_[A-Za-z0-9]{10,64}$/.test(value) || value.trim() !== value)
-  )
+  if (value !== undefined && !/^org_[A-Za-z0-9]{10,64}$/.test(value))
     throw new CliError("INVALID_ARGUMENT", "Invalid organization ID.", {
       exit: EXIT.usage,
       next: "Organization IDs look like org_… Run `crisper orgs list`.",
