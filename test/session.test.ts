@@ -260,7 +260,6 @@ describe("session storage", () => {
             expiresAt: 1_000_000 + 3600_000,
             scope: null,
             subject: null,
-            email: null,
             defaultOrgId: null,
             signedInAt: "2026-11-01T00:00:00.000Z",
           },

@@ -127,7 +127,6 @@ async function run(argv: string[], answer?: string) {
     err: (s: string) => err.push(s),
   };
   const cli = createProgram({
-    argv,
     writer,
     context(mode, signal) {
       const ctx = defaultContext(mode, signal);

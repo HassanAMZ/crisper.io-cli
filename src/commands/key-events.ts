@@ -1,5 +1,6 @@
 import type { Session } from "../auth/session.js";
 import { CliError, EXIT } from "../errors.js";
+import { normalizeDomain } from "../validation.js";
 import type { CommandContext } from "./context.js";
 import { KEY_EVENTS_TOOLS } from "./options.js";
 import { approvalFlagsOrThrow, callWithApproval } from "./settings.js";
@@ -8,7 +9,6 @@ import {
   type TargetFlags,
   assertFastDefaultOrg,
   listSites,
-  normalizeDomain,
   resolveOrg,
   resolveSite,
 } from "./target.js";
@@ -21,8 +21,6 @@ type Flags = TargetFlags & {
   preview?: boolean;
   confirmation?: string;
 };
-
-export { KEY_EVENTS_TOOLS };
 
 export type KeyEventsOperation = keyof typeof KEY_EVENTS_TOOLS;
 

@@ -17,7 +17,7 @@ import {
  * `<origin>/api/mcp` with the customer's own token; the server decides what
  * that token may see. A 401 gets one refresh and one retry, then exit 3.
  */
-export type ToolResult = { data: unknown; requestId: string | null };
+export type ToolResult = { data: unknown };
 
 /** Where the server puts a tool error's stable code (lib/mcp/server.ts). */
 export const ERROR_CODE_META = "io.crisper/errorCode";
@@ -400,7 +400,7 @@ async function once(
     throw error;
   }
   if (!result.isError && result.structuredContent !== undefined)
-    return { data: result.structuredContent, requestId: null };
+    return { data: result.structuredContent };
 
   const content = Array.isArray(result.content) ? result.content : [];
   const text = content
@@ -424,9 +424,9 @@ async function once(
     );
   }
   try {
-    return { data: JSON.parse(text), requestId: null };
+    return { data: JSON.parse(text) };
   } catch {
-    return { data: { text }, requestId: null };
+    return { data: { text } };
   }
 }
 

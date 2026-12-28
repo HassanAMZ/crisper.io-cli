@@ -9,13 +9,13 @@ import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { normalizeDomain } from "../src/commands/target.js";
 import {
   CONNECT_RETRY_DELAYS_MS,
   LOOPBACK_REFUSED_DELAYS_MS,
   retryingFetch,
 } from "../src/net.js";
 import { MAX_STDIN_BYTES, readStdin, terminal } from "../src/prompt.js";
+import { normalizeDomain } from "../src/validation.js";
 
 const EVENTS = ["data", "end", "error", "close"] as const;
 const listeners = (stream: Readable) =>

@@ -229,13 +229,14 @@ describe("pollForToken", () => {
         },
       },
     ]);
-    try {
-      await pollForToken(pollArgs, { fetcher, sleep: c.sleep, now: c.now });
-    } catch (error) {
-      expect(error).toBeInstanceOf(CliError);
-      expect(JSON.stringify((error as CliError).toJSON())).not.toContain(
-        "dev-secret",
-      );
-    }
+    const error = await pollForToken(pollArgs, {
+      fetcher,
+      sleep: c.sleep,
+      now: c.now,
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(CliError);
+    expect(JSON.stringify((error as CliError).toJSON())).not.toContain(
+      "dev-secret",
+    );
   });
 });

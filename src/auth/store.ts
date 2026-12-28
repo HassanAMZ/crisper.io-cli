@@ -131,7 +131,6 @@ export type Profile = {
   slot?: string;
   /** Clerk user ID, as reported by the server after sign-in. */
   subject: string | null;
-  email: string | null;
   defaultOrgId: string | null;
   /** Site chosen with `crisper sites use`; cleared when the organization changes. */
   defaultSiteId?: string | null;

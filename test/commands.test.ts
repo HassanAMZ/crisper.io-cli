@@ -191,7 +191,7 @@ function harness() {
       err.length = 0;
       calls.length = 0;
       requests.length = 0;
-      const { run } = createProgram({ context, writer, argv });
+      const { run } = createProgram({ context, writer });
       return run(argv);
     },
     /** Run with a controller the test can abort mid-request. */
@@ -203,7 +203,6 @@ function harness() {
       const { run } = createProgram({
         context,
         writer,
-        argv,
         signal: controller.signal,
       });
       return run(argv);
@@ -219,7 +218,6 @@ function harness() {
       const { run } = createProgram({
         context,
         writer,
-        argv,
         signal: controller.signal,
       });
       return run(argv);

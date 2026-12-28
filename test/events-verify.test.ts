@@ -221,7 +221,6 @@ async function verify(
   const { run } = createProgram({
     context,
     writer,
-    argv,
     signal: controller.signal,
   });
   return run(argv);

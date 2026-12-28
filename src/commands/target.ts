@@ -7,8 +7,6 @@ import { normalizeDomain } from "../validation.js";
 import { type CommandContext } from "./context.js";
 import { canChoose, fetchOrganizations } from "./orgs.js";
 
-export { normalizeDomain };
-
 export type Site = {
   websiteId: string;
   domain: string;

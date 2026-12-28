@@ -50,8 +50,6 @@ export type ProgramDeps = {
   context?: (mode: OutputMode, signal: AbortSignal) => CommandContext;
   writer?: Writer;
   signal?: AbortSignal;
-  /** The argv being parsed, so usage errors know whether `--json` was asked for. */
-  argv?: string[];
   env?: NodeJS.ProcessEnv;
 };
 

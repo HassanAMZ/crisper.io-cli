@@ -5,6 +5,7 @@ import { waiting } from "../net.js";
 import { safeText, shellArg, table } from "../output.js";
 import { confirm } from "../prompt.js";
 import { record } from "../record.js";
+import { normalizeDomain } from "../validation.js";
 import { type CommandContext } from "./context.js";
 import { SITE_TYPES } from "./options.js";
 import { canChoose } from "./orgs.js";
@@ -15,12 +16,9 @@ import {
   assertFastDefaultOrg,
   chooseSite,
   listSites,
-  normalizeDomain,
   resolveOrg,
   resolveSite,
 } from "./target.js";
-
-export { SITE_TYPES };
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
