@@ -12,6 +12,7 @@ import { readFileSync, statSync } from "node:fs";
 const TRACKED_ALLOWLIST = [
   /^\.github\/workflows\/[a-z0-9-]+\.yml$/,
   /^\.gitignore$/,
+  /^AGENTS\.md$/,
   /^README\.md$/,
   /^skills\/crisper\/SKILL\.md$/,
   /^LICENSE(\.md)?$/,
